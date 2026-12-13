@@ -51,9 +51,15 @@ const PROBE_SMALL = { bytes: ACCEL_PROBE_BYTES, ms: ACCEL_PROBE_MS, headersTimeo
 const UA = 'Win-Box-Updater';
 const MIN_DOWNLOAD_BPS = 1024 * 1024;      // 下载 10s 窗口均速 < 1 MiB/s → 换线
 const SPEED_WINDOW_MS = 10000;
-const NEAR_DONE_RATIO = 0.9;               // 进度 >90% 不再因慢切
-const SLOW_SWITCH_FALLBACK_THRESHOLD = 3;  // 累计 3 次不达标 → 用记住的线路兜底
-const PREF_FILE_NAME = 'preferred-line.json';
+
+// ★ 进度超过 50% 后不再因速度慢切线路（原 90% 已改为 50%）
+const NEAR_DONE_RATIO = 0.5;
+
+const SLOW_SWITCH_FALLBACK_THRESHOLD = 3;  // 累计 3 次速度不达标 → 用记住的线路兜底
+
+// ★ 快速线路记录的文本文件（用户可读、可编辑）
+const FAST_LINES_FILE = 'fast-lines.txt';
+const FAST_LINES_MAX = 30;
 
 // ★ 早期拦截：content-length 低于真实大小的这个比例 → 判定为错误页
 const SIZE_MISMATCH_EARLY_RATIO = 0.9;
@@ -93,29 +99,65 @@ function prefixOfUrl(url) {
   return null;
 }
 
-// ---- 记住线路的持久化 ----
-function prefFilePath() { return join(app.getPath('userData'), PREF_FILE_NAME); }
-function loadPreferredPrefix() {
-  try {
-    const p = prefFilePath();
-    if (!existsSync(p)) return null;
-    const j = JSON.parse(readFileSync(p, 'utf8'));
-    return typeof j.prefix === 'string' && j.prefix ? j.prefix : null;
-  } catch { return null; }
+// =========================================================================
+// [3] ★ 快速线路记录（文本文件 fast-lines.txt）
+//
+// 文件格式（示例）：
+//   # Win-Box 快速线路记录
+//   # 每行一个加速前缀 URL，越靠前越优先。第一行会被直接用于下载。
+//   # 可直接手动编辑：删除某行即可停用该线路。
+//   # 最后更新: 2024-01-01T00:00:00.000Z
+//   
+//   https://gh-proxy.org/
+//   https://gh.acmsz.top/
+// =========================================================================
+function fastLinesPath() {
+  return join(app.getPath('userData'), FAST_LINES_FILE);
 }
-function savePreferredPrefix(prefix, host) {
+
+function loadPreferredLines() {
   try {
+    const p = fastLinesPath();
+    if (!existsSync(p)) return [];
+    const text = readFileSync(p, 'utf8');
+    return text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'));
+  } catch {
+    return [];
+  }
+}
+
+function savePreferredLine(prefix, host) {
+  try {
+    const p = fastLinesPath();
+    let lines = loadPreferredLines();
+    // 去重：已存在则移除（后面会插到最前）
+    lines = lines.filter((l) => l !== prefix);
+    lines.unshift(prefix);
+    if (lines.length > FAST_LINES_MAX) lines = lines.slice(0, FAST_LINES_MAX);
+
     mkdirSync(app.getPath('userData'), { recursive: true });
-    writeFileSync(prefFilePath(), JSON.stringify({
-      prefix, host: host || hostOf(prefix), savedAt: new Date().toISOString(),
-    }, null, 2), 'utf8');
+    const content = [
+      '# Win-Box 快速线路记录',
+      '# 每行一个加速前缀 URL，越靠前越优先。第一行会被直接用于下载。',
+      '# 可直接手动编辑：删除某行即可停用该线路。',
+      `# 最后更新: ${new Date().toISOString()}`,
+      `# host: ${host || hostOf(prefix)}`,
+      '',
+      ...lines,
+      '',
+    ].join('\n');
+    writeFileSync(p, content, 'utf8');
     return true;
-  } catch { return false; }
+  } catch {
+    return false;
+  }
 }
 
 // =========================================================================
-// [3] ★ 探测真实文件大小（跟随重定向，优先 Range 0-0）
-// 返回 { size, status, finalUrl }；size=0 表示探测失败
+// [4] ★ 探测真实文件大小（跟随重定向，优先 Range 0-0）
 // =========================================================================
 async function probeRemoteSize(startUrl) {
   let url = startUrl;
@@ -138,7 +180,6 @@ async function probeRemoteSize(startUrl) {
     }
     clearTimeout(timer);
 
-    // 立即丢弃 body（避免把整个文件拖下来）
     try {
       if (res.body) {
         res.body.on('error', () => {});
@@ -146,7 +187,6 @@ async function probeRemoteSize(startUrl) {
       }
     } catch {}
 
-    // 跟随重定向
     if (res.statusCode >= 300 && res.statusCode < 400) {
       const loc = res.headers['location'];
       if (loc) {
@@ -156,13 +196,11 @@ async function probeRemoteSize(startUrl) {
       }
     }
 
-    // content-range: bytes 0-0/123456 或 bytes */123456（416）
     const cr = res.headers['content-range'];
     if (cr) {
       const m = /bytes\s+(?:\d+-\d+|\*)\/(\d+)/i.exec(String(cr));
       if (m) return { size: Number(m[1]), status: res.statusCode, finalUrl: url };
     }
-    // 200 时用 content-length
     if (res.statusCode === 200) {
       const cl = Number(res.headers['content-length']);
       return { size: cl > 0 ? cl : 0, status: 200, finalUrl: url };
@@ -173,7 +211,7 @@ async function probeRemoteSize(startUrl) {
 }
 
 // =========================================================================
-// [4] 测速（按响应时间 TTFB 升序，无门槛）
+// [5] 测速（按响应时间 TTFB 升序，无门槛）
 // =========================================================================
 async function probeSpeed(url, opts) {
   const ac = new AbortController();
@@ -258,7 +296,7 @@ async function speedTest(urls, emit) {
 }
 
 // =========================================================================
-// [5] 下载（含真实大小校验）
+// [6] 下载
 // =========================================================================
 async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
   const { minSpeedBps = 0, speedWindowMs = SPEED_WINDOW_MS } = opts;
@@ -276,7 +314,6 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     dispatcher: dispatchChain(url, agent)[0],
   });
 
-  // 跟随重定向
   const loc = res.headers['location'];
   if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
     await res.body.dump();
@@ -327,12 +364,15 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     }
   });
 
-  // 滚动窗口速度监控（>90% 忽略）
+  // 滚动窗口速度监控（>50% 忽略）
   if (minSpeedBps > 0) {
     const samples = [{ t: Date.now(), bytes: 0 }];
     speedCheck = setInterval(() => {
       if (abortedBySpeed) return;
+
+      // ★ 进度 > 50%：不再因速度慢切线路
       if (total > 0 && received / total > NEAR_DONE_RATIO) return;
+
       const now = Date.now();
       samples.push({ t: now, bytes: received });
       while (samples.length > 2 && now - samples[0].t > speedWindowMs) samples.shift();
@@ -392,14 +432,28 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
 
   let lastErr = '下载失败';
 
-  const savedPrefix = loadPreferredPrefix();
-  const savedUrl = savedPrefix ? accelUrls.find((u) => u.startsWith(savedPrefix)) : null;
-  if (savedUrl) emit({ type: 'log', text: `已记住线路：${hostOf(savedUrl)}，直接使用` });
+  // ★ 读取快速线路记录（文本文件），映射到候选 URL
+  const savedLines = loadPreferredLines();
+  const savedUrls = [];
+  for (const prefix of savedLines) {
+    const u = accelUrls.find((x) => x.startsWith(prefix));
+    if (u && !savedUrls.includes(u)) savedUrls.push(u);
+  }
+  if (savedUrls.length > 0) {
+    emit({
+      type: 'log',
+      text: `已记住 ${savedUrls.length} 条快速线路（${fastLinesPath()}），优先使用：${savedUrls.map(hostOf).join('、')}`,
+    });
+  }
 
-  // 有记住线路 → 直接用它开始；否则按响应时间排序
+  // 主用的「记住线路」（用于速度不达标兜底）
+  const savedUrl = savedUrls.length > 0 ? savedUrls[0] : null;
+
+  // ★ 有快速线路 → 直接使用，跳过测速；否则按响应时间排序
   let urls;
-  if (savedUrl) {
-    urls = [savedUrl, ...accelUrls.filter((u) => u !== savedUrl)];
+  if (savedUrls.length > 0) {
+    urls = [...savedUrls, ...accelUrls.filter((u) => !savedUrls.includes(u))];
+    emit({ type: 'log', text: `直接使用快速线路开始下载（跳过测速）` });
   } else {
     try { urls = await speedTest(accelUrls, emit); }
     catch (e) {
@@ -456,10 +510,12 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
       rmSync(dest, { force: true });
       renameSync(part, dest);
 
+      // ★ 成功 → 把这条线路写入快速线路文件（置顶）
       const usedPrefix = prefixOfUrl(url);
-      if (usedPrefix && usedPrefix !== savedPrefix) {
-        if (savePreferredPrefix(usedPrefix, host)) {
-          emit({ type: 'log', text: `已记住线路：${host}（${usedPrefix}）` });
+      if (usedPrefix) {
+        const saved = savePreferredLine(usedPrefix, host);
+        if (saved) {
+          emit({ type: 'log', text: `已记住快速线路：${host}（${fastLinesPath()}）` });
         }
       }
 
@@ -514,7 +570,7 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
 }
 
 // =========================================================================
-// [6] Electron 接口
+// [7] Electron 接口
 // =========================================================================
 let mainWindow = null;
 
@@ -544,12 +600,32 @@ ipcMain.handle('open-dir', async (_e, dirPath) => {
   catch (e) { return e.message || String(e); }
 });
 
+// ★ 新增：让 UI 可以打开快速线路文件所在目录
+ipcMain.handle('open-fast-lines', async () => {
+  try {
+    const p = fastLinesPath();
+    // 若文件不存在先创建空文件（带注释）
+    if (!existsSync(p)) {
+      mkdirSync(app.getPath('userData'), { recursive: true });
+      writeFileSync(p, [
+        '# Win-Box 快速线路记录',
+        '# 每行一个加速前缀 URL，越靠前越优先。第一行会被直接用于下载。',
+        '# 可直接手动编辑：删除某行即可停用该线路。',
+        '',
+      ].join('\n'), 'utf8');
+    }
+    return (await shell.openPath(p)) || null;
+  } catch (e) {
+    return e.message || String(e);
+  }
+});
+
 ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
   const emit = (msg) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('progress', msg);
   };
 
-  // 抽回原始地址（若用户粘贴了带加速前缀的链接）
+  // 抽回原始地址
   let rawUrl = (url || '').trim();
   for (const scheme of ['https://github.com/', 'http://github.com/']) {
     const i = rawUrl.indexOf(scheme);
@@ -573,7 +649,7 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
   emit({ type: 'log', text: '' });
 
   try {
-    // ★ 探测真实大小（优先直连；直连失败再用代理探测）
+    // 探测真实大小
     emit({ type: 'phase', text: `探测文件真实大小…` });
     let expectedSize = 0;
 
@@ -585,7 +661,6 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
       expectedSize = direct.size;
       emit({ type: 'log', text: `文件真实大小：${formatBytes(expectedSize)}（直连探测）` });
     } else {
-      // 代理探测（最多 3 条）
       for (const u of candidates.slice(0, 3)) {
         if (u === rawUrl) continue;
         const p = await probeRemoteSize(u);
@@ -605,7 +680,7 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
       return await downloadPackage(candidates, fullPath, expectedSize, emit);
     }
 
-    // 非 GitHub：单线路，无速度门限，但做大小校验 + 简单重试
+    // 非 GitHub：单线路，无速度门限，简单重试
     const part = fullPath + '.part';
     let attempts = 0;
     while (true) {
@@ -627,8 +702,8 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
       } catch (e) {
         rmSync(part, { force: true });
         emit({ type: 'log', text: `非 GitHub 下载失败（第 ${attempts} 次）：${e.message}` });
-        if (e.sizeMismatch) throw e;       // 大小不符是硬错误，重试无用
-        if (attempts >= 5) throw e;        // 网络类错误最多重试 5 次
+        if (e.sizeMismatch) throw e;
+        if (attempts >= 5) throw e;
         await new Promise((r) => setTimeout(r, 2000));
       }
     }
