@@ -1,9 +1,9 @@
-// main.js — 确保能够下载（真实大小探测 + 严格校验 + 双线程）
+// main.js — 双线程下载（A：测速优选；B：快速线路直连）+ 暂停
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron');
 const { Agent, request } = require('undici');
 const {
   createWriteStream, existsSync, mkdirSync, renameSync, rmSync, statSync,
-  readFileSync, writeFileSync,
+  readFileSync, writeFileSync, copyFileSync,
 } = require('node:fs');
 const { pipeline } = require('node:stream/promises');
 const { join, dirname } = require('node:path');
@@ -49,22 +49,17 @@ const ACCEL_PROBE_MS = 2200;
 const PROBE_SMALL = { bytes: ACCEL_PROBE_BYTES, ms: ACCEL_PROBE_MS, headersTimeout: 2500 };
 
 const UA = 'Win-Box-Updater';
-const MIN_DOWNLOAD_BPS = 1024 * 1024;      // 下载 10s 窗口均速 < 1 MiB/s → 换线
+const MIN_DOWNLOAD_BPS = 1024 * 1024;
 const SPEED_WINDOW_MS = 10000;
-
-// 进度超过 50% 后不再因速度慢切线路
 const NEAR_DONE_RATIO = 0.5;
+const SLOW_SWITCH_FALLBACK_THRESHOLD = 3;
 
-const SLOW_SWITCH_FALLBACK_THRESHOLD = 3;  // 累计 3 次速度不达标 → 用记住的线路兜底
-
-// 快速线路记录的文本文件（放在程序根目录，用户可读、可编辑）
 const FAST_LINES_FILE = 'fast-lines.txt';
 const FAST_LINES_MAX = 30;
 
-// 早期拦截：content-length 低于真实大小的这个比例 → 判定为错误页
 const SIZE_MISMATCH_EARLY_RATIO = 0.9;
 
-// 双线程模式下，单个线程的总尝试次数上限（防止两边都失败时无限循环）
+// 单线程总尝试次数上限（防止两个都失败时无限循环）
 const MAX_ATTEMPTS_PER_THREAD = 60;
 
 // =========================================================================
@@ -102,7 +97,7 @@ function prefixOfUrl(url) {
   return null;
 }
 
-// 文件名最后一个点前加 s：app.exe → apps.exe；app → apps；app.tar.gz → app.tars.gz
+// 文件名最后一个点前加 s：app.exe → apps.exe；app.tar.gz → app.tars.gz
 function withSSuffix(filename) {
   const i = filename.lastIndexOf('.');
   if (i <= 0) return filename + 's';
@@ -111,21 +106,12 @@ function withSSuffix(filename) {
 
 // =========================================================================
 // [3] 快速线路记录（程序根目录下的 fast-lines.txt）
-//
-// 文件格式（示例）：
-//   # Win-Box 快速线路记录
-//   # 每行一个加速前缀 URL，越靠前越优先。第一行会被直接用于下载。
-//   # 可直接手动编辑：删除某行即可停用该线路。
-//   # 最后更新: 2024-01-01T00:00:00.000Z
-//
-//   https://gh-proxy.org/
-//   https://gh.acmsz.top/
 // =========================================================================
-
-// 程序根目录：打包后 = exe 所在目录；开发时 = 项目根目录（含 package.json）
 function appRootDir() {
+  if (process.env.PORTABLE_EXECUTABLE_DIR) return process.env.PORTABLE_EXECUTABLE_DIR;
   try {
-    return app.isPackaged ? dirname(app.getPath('exe')) : app.getAppPath();
+    if (app.isPackaged) return dirname(process.execPath);
+    return app.getAppPath();
   } catch {
     return __dirname;
   }
@@ -133,6 +119,19 @@ function appRootDir() {
 
 function fastLinesPath() {
   return join(appRootDir(), FAST_LINES_FILE);
+}
+
+// 首次启动：若程序根目录没有 fast-lines.txt，但旧 userData 下有，迁移过来
+function ensureFastLinesMigrated() {
+  try {
+    const p = fastLinesPath();
+    if (existsSync(p)) return;
+    const old = join(app.getPath('userData'), FAST_LINES_FILE);
+    if (existsSync(old)) {
+      mkdirSync(dirname(p), { recursive: true });
+      copyFileSync(old, p);
+    }
+  } catch {}
 }
 
 function loadPreferredLines() {
@@ -176,7 +175,26 @@ function savePreferredLine(prefix, host) {
 }
 
 // =========================================================================
-// [4] 探测真实文件大小（跟随重定向，优先 Range 0-0）
+// [4] 暂停控制
+// =========================================================================
+const activeBodies = new Set();
+let downloadPaused = false;
+
+function setDownloadPaused(p) {
+  downloadPaused = !!p;
+  for (const body of activeBodies) {
+    try {
+      if (downloadPaused) {
+        if (typeof body.pause === 'function') body.pause();
+      } else {
+        if (typeof body.resume === 'function') body.resume();
+      }
+    } catch {}
+  }
+}
+
+// =========================================================================
+// [5] 探测真实文件大小
 // =========================================================================
 async function probeRemoteSize(startUrl) {
   let url = startUrl;
@@ -230,7 +248,7 @@ async function probeRemoteSize(startUrl) {
 }
 
 // =========================================================================
-// [5] 测速（按响应时间 TTFB 升序，无门槛）
+// [6] 测速
 // =========================================================================
 async function probeSpeed(url, opts) {
   const ac = new AbortController();
@@ -315,7 +333,7 @@ async function speedTest(urls, emit) {
 }
 
 // =========================================================================
-// [6] 下载
+// [7] 单个文件下载
 // =========================================================================
 async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
   const { minSpeedBps = 0, speedWindowMs = SPEED_WINDOW_MS } = opts;
@@ -348,7 +366,6 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
   const total = Number(res.headers['content-length']) || 0;
   const contentType = String(res.headers['content-type'] || '');
 
-  // 早期拦截 1：content-length 明显小于真实大小 → 错误页
   if (expectSize > 0 && total > 0 && total < expectSize * SIZE_MISMATCH_EARLY_RATIO) {
     try { res.body.destroy(); } catch {}
     throw Object.assign(
@@ -357,7 +374,6 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     );
   }
 
-  // 早期拦截 2：expectSize 未知 + HTML/JSON 小响应 → 错误页
   if (
     expectSize === 0 && total > 0 && total < 65536 &&
     /text\/html|application\/json/i.test(contentType)
@@ -383,13 +399,18 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     }
   });
 
-  // 滚动窗口速度监控（>50% 忽略）
   if (minSpeedBps > 0) {
     const samples = [{ t: Date.now(), bytes: 0 }];
     speedCheck = setInterval(() => {
       if (abortedBySpeed) return;
 
-      // 进度 > 50%：不再因速度慢切线路
+      // 暂停期间不判定速度，重置窗口
+      if (downloadPaused) {
+        samples.length = 0;
+        samples.push({ t: Date.now(), bytes: received });
+        return;
+      }
+
       if (total > 0 && received / total > NEAR_DONE_RATIO) return;
 
       const now = Date.now();
@@ -407,6 +428,12 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     }, 500);
   }
 
+  // 若开始请求时已处于暂停状态，立即暂停
+  if (downloadPaused) {
+    try { res.body.pause(); } catch {}
+  }
+  activeBodies.add(res.body);
+
   const ws = createWriteStream(partPath);
   try {
     await pipeline(res.body, ws);
@@ -418,10 +445,10 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     }
     throw e;
   } finally {
+    activeBodies.delete(res.body);
     if (speedCheck) { clearInterval(speedCheck); speedCheck = null; }
   }
 
-  // 最终校验
   if (expectSize > 0 && received !== expectSize) {
     throw Object.assign(
       new Error(`下载大小不符：收到 ${formatBytes(received)}，期望 ${formatBytes(expectSize)}`),
@@ -439,65 +466,34 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
 }
 
 // -------------------------------------------------------------------------
-// 线程 A：原逻辑（测速 + 快速线路优先 + 1MB/s 速度门限 + 无限换线兜底）
-// opts.shouldStop(): 另一线程已完成时返回 true，本线程在下一轮检查时停止
+// 线程 A：原逻辑（测速 + 1MB/s 速度门限 + 换线），不读 fast-lines.txt
 // -------------------------------------------------------------------------
-async function downloadPackage(accelUrls, dest, expectSize, emit, opts = {}) {
-  const { shouldStop } = opts;
+async function downloadPackage(accelUrls, dest, expectSize, emit) {
   mkdirSync(dirname(dest), { recursive: true });
 
   if (existsSync(dest) && expectSize > 0 && statSync(dest).size === expectSize) {
     emit({ type: 'log', text: `已存在同大小文件，跳过下载` });
-    return { ok: true, path: dest };
+    return { ok: true, path: dest, skipped: true };
   }
 
   const part = dest + '.part';
   rmSync(part, { force: true });
 
   let lastErr = '下载失败';
-
-  // 读取快速线路记录（程序根目录 fast-lines.txt），映射到候选 URL
-  const savedLines = loadPreferredLines();
-  const savedUrls = [];
-  for (const prefix of savedLines) {
-    const u = accelUrls.find((x) => x.startsWith(prefix));
-    if (u && !savedUrls.includes(u)) savedUrls.push(u);
-  }
-  if (savedUrls.length > 0) {
-    emit({
-      type: 'log',
-      text: `已记住 ${savedUrls.length} 条快速线路（${fastLinesPath()}），优先使用：${savedUrls.map(hostOf).join('、')}`,
-    });
-  }
-
-  const savedUrl = savedUrls.length > 0 ? savedUrls[0] : null;
-
-  // 有快速线路 → 直接使用，跳过测速；否则按响应时间排序
   let urls;
-  if (savedUrls.length > 0) {
-    urls = [...savedUrls, ...accelUrls.filter((u) => !savedUrls.includes(u))];
-    emit({ type: 'log', text: `直接使用快速线路开始下载（跳过测速）` });
-  } else {
-    try { urls = await speedTest(accelUrls, emit); }
-    catch (e) {
-      emit({ type: 'log', text: `测速失败（按原顺序）：${e.message}` });
-      urls = accelUrls.slice();
-    }
+  try { urls = await speedTest(accelUrls, emit); }
+  catch (e) {
+    emit({ type: 'log', text: `测速失败（按原顺序）：${e.message}` });
+    urls = accelUrls.slice();
   }
 
   let remaining = urls.slice();
   let round = 0;
   let slowSwitchCount = 0;
-  let savedUrlRetryCount = 0;
-  const MAX_SAVED_RETRY = 2;
   let totalAttempts = 0;
   let hinted = false;
 
   while (true) {
-    if (shouldStop && shouldStop()) {
-      lastErr = '另一线程已完成，本线程停止';
-      break;
-    }
     if (totalAttempts >= MAX_ATTEMPTS_PER_THREAD) {
       lastErr = `尝试次数已达上限（${MAX_ATTEMPTS_PER_THREAD}）`;
       break;
@@ -505,7 +501,7 @@ async function downloadPackage(accelUrls, dest, expectSize, emit, opts = {}) {
 
     if (remaining.length === 0) {
       round++;
-      emit({ type: 'log', text: `全部线路已尝试，重新测速开始第 ${round} 轮（无限制重试）…` });
+      emit({ type: 'log', text: `全部线路已尝试，重新测速开始第 ${round} 轮…` });
       try { remaining = await speedTest(urls, emit); }
       catch (e) {
         emit({ type: 'log', text: `重新测速失败（按原顺序）：${e.message}` });
@@ -542,11 +538,14 @@ async function downloadPackage(accelUrls, dest, expectSize, emit, opts = {}) {
       rmSync(dest, { force: true });
       renameSync(part, dest);
 
+      // 成功的线路写入 fast-lines.txt（供 B 线程下次直接使用）
       const usedPrefix = prefixOfUrl(url);
       if (usedPrefix) {
         const saved = savePreferredLine(usedPrefix, host);
         if (saved) {
           emit({ type: 'log', text: `已记住快速线路：${host}（${fastLinesPath()}）` });
+        } else {
+          emit({ type: 'log', text: `⚠ 无法写入快速线路文件（可能无写权限）：${fastLinesPath()}` });
         }
       }
 
@@ -559,31 +558,19 @@ async function downloadPackage(accelUrls, dest, expectSize, emit, opts = {}) {
       if (e.abortedBySpeed) {
         slowSwitchCount++;
         emit({ type: 'log', text: `⚡ ${host} 10s 均速 < 1 MB/s，准备换线（累计 ${slowSwitchCount} 次）` });
-
-        if (
-          slowSwitchCount >= SLOW_SWITCH_FALLBACK_THRESHOLD &&
-          savedUrl && url !== savedUrl &&
-          !remaining.includes(savedUrl) &&
-          savedUrlRetryCount < MAX_SAVED_RETRY
-        ) {
-          emit({ type: 'log', text: `⚠ 累计 ${slowSwitchCount} 次不达标，回到记住线路：${hostOf(savedUrl)}` });
-          remaining.unshift(savedUrl);
-          savedUrlRetryCount++;
-        } else {
-          emit({ type: 'log', text: `重新测速中…` });
-          try {
-            const ranked = await speedTest([...remaining, url], emit);
-            remaining = ranked.filter((u) => u !== url).concat([url]);
-          } catch (e2) {
-            emit({ type: 'log', text: `重新测速失败（保留原顺序）：${e2.message}` });
-            remaining.push(url);
-          }
+        emit({ type: 'log', text: `重新测速中…` });
+        try {
+          const ranked = await speedTest([...remaining, url], emit);
+          remaining = ranked.filter((u) => u !== url).concat([url]);
+        } catch (e2) {
+          emit({ type: 'log', text: `重新测速失败（保留原顺序）：${e2.message}` });
+          remaining.push(url);
         }
       } else if (e.sizeMismatch) {
         emit({ type: 'log', text: `✗ ${host} 大小异常：${lastErr}` });
         if (!hinted && totalAttempts >= 8) {
           hinted = true;
-          emit({ type: 'log', text: `⚠ 已尝试 ${totalAttempts} 次仍未成功，请确认下载地址是有效的文件直链（GitHub 必须是 /releases/download/... 形式，而不是 release 页面）` });
+          emit({ type: 'log', text: `⚠ 已尝试 ${totalAttempts} 次仍未成功，请确认下载地址是有效的文件直链` });
         }
       } else {
         emit({ type: 'log', text: `更新下载失败（${host}）：${lastErr}` });
@@ -599,22 +586,19 @@ async function downloadPackage(accelUrls, dest, expectSize, emit, opts = {}) {
 }
 
 // -------------------------------------------------------------------------
-// 线程 B：直接使用文本中的快速线路，不测速、不限速，直接下载
-// opts.shouldStop(): 另一线程已完成时返回 true
+// 线程 B：直接使用 fast-lines.txt 中的快速线路，不测速、不限速
 // -------------------------------------------------------------------------
-async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {}) {
-  const { shouldStop } = opts;
+async function downloadPackageFast(accelUrls, dest, expectSize, emit) {
   mkdirSync(dirname(dest), { recursive: true });
 
   if (existsSync(dest) && expectSize > 0 && statSync(dest).size === expectSize) {
     emit({ type: 'log', text: `已存在同大小文件，跳过下载` });
-    return { ok: true, path: dest };
+    return { ok: true, path: dest, skipped: true };
   }
 
   const part = dest + '.part';
   rmSync(part, { force: true });
 
-  // 只使用文本中记录的快速线路；无记录时退回候选原顺序
   const savedLines = loadPreferredLines();
   const savedUrls = [];
   for (const prefix of savedLines) {
@@ -625,10 +609,10 @@ async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {})
   let urls;
   if (savedUrls.length > 0) {
     urls = [...savedUrls, ...accelUrls.filter((u) => !savedUrls.includes(u))];
-    emit({ type: 'log', text: `快速线路直连（不测速、不限速）：${savedUrls.map(hostOf).join('、')}` });
+    emit({ type: 'log', text: `使用记住的快速线路直连（不测速、不限速）：${savedUrls.map(hostOf).join('、')}` });
   } else {
     urls = accelUrls.slice();
-    emit({ type: 'log', text: `文本中暂无快速线路，按候选顺序直连（不测速、不限速）` });
+    emit({ type: 'log', text: `fast-lines.txt 中暂无记录，按候选顺序直连（不测速、不限速）` });
   }
 
   let lastErr = '下载失败';
@@ -637,10 +621,6 @@ async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {})
   let totalAttempts = 0;
 
   while (true) {
-    if (shouldStop && shouldStop()) {
-      lastErr = '另一线程已完成，本线程停止';
-      break;
-    }
     if (totalAttempts >= MAX_ATTEMPTS_PER_THREAD) {
       lastErr = `尝试次数已达上限（${MAX_ATTEMPTS_PER_THREAD}）`;
       break;
@@ -662,7 +642,6 @@ async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {})
     emit({ type: 'phase', text: `快速直连下载中 · ${host}` });
 
     try {
-      // 不测速、不限速
       await downloadOne(url, part, expectSize, emit, 0, { minSpeedBps: 0 });
 
       const actualSize = statSync(part).size;
@@ -678,7 +657,12 @@ async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {})
 
       const usedPrefix = prefixOfUrl(url);
       if (usedPrefix) {
-        savePreferredLine(usedPrefix, host);
+        const saved = savePreferredLine(usedPrefix, host);
+        if (saved) {
+          emit({ type: 'log', text: `已记住快速线路：${host}（${fastLinesPath()}）` });
+        } else {
+          emit({ type: 'log', text: `⚠ 无法写入快速线路文件（可能无写权限）：${fastLinesPath()}` });
+        }
       }
 
       emit({ type: 'log', text: `快速直连完成 ${dest}（源 ${host}，${formatBytes(actualSize)}）` });
@@ -698,14 +682,14 @@ async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {})
 }
 
 // =========================================================================
-// [7] Electron 接口
+// [8] Electron 接口
 // =========================================================================
 let mainWindow = null;
 
 function createWindow() {
   Menu.setApplicationMenu(null);
   mainWindow = new BrowserWindow({
-    width: 820, height: 720, minWidth: 700, minHeight: 620,
+    width: 860, height: 780, minWidth: 720, minHeight: 640,
     backgroundColor: '#0f1115', title: '下载加速器', autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, 'preload.js'),
@@ -728,7 +712,6 @@ ipcMain.handle('open-dir', async (_e, dirPath) => {
   catch (e) { return e.message || String(e); }
 });
 
-// 让 UI 可以打开快速线路文件（程序根目录）
 ipcMain.handle('open-fast-lines', async () => {
   try {
     const p = fastLinesPath();
@@ -747,7 +730,11 @@ ipcMain.handle('open-fast-lines', async () => {
   }
 });
 
-// 给某线程的 emit 加标签（并拦截 done，由外层统一发）
+ipcMain.handle('set-paused', (_e, p) => {
+  setDownloadPaused(!!p);
+  return true;
+});
+
 function makeTaggedEmit(emit, tag) {
   return (msg) => {
     if (!msg) return;
@@ -778,8 +765,12 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
     || /githubusercontent\.com/i.test(rawUrl);
   const candidates = isGithub ? buildAccelUrls(rawUrl) : [rawUrl];
 
+  // 新任务：确保非暂停状态
+  downloadPaused = false;
+
   emit({ type: 'log', text: `原始地址：${rawUrl}` });
   emit({ type: 'log', text: `候选线路：${candidates.length} 条` });
+  emit({ type: 'log', text: `快速线路文件：${fastLinesPath()}` });
   emit({ type: 'log', text: '' });
 
   const fullPath = join(dest, filename);
@@ -787,7 +778,6 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
   emit({ type: 'log', text: '' });
 
   try {
-    // 探测真实大小
     emit({ type: 'phase', text: `探测文件真实大小…` });
     let expectedSize = 0;
 
@@ -815,49 +805,43 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
     emit({ type: 'log', text: '' });
 
     if (isGithub) {
-      // ★ 双线程并行
+      // ★ 双线程完全独立
       const fastFilename = withSSuffix(filename);
       const fastPath = join(dest, fastFilename);
 
       emit({ type: 'log', text: `并行下载：线程A → ${filename}；线程B（快速线路直连）→ ${fastFilename}` });
       emit({ type: 'log', text: '' });
 
-      const state = { mainSucceeded: false, fastSucceeded: false };
       const emitA = makeTaggedEmit(emit, 'A');
       const emitB = makeTaggedEmit(emit, 'B');
 
-      const pA = downloadPackage(candidates, fullPath, expectedSize, emitA, {
-        shouldStop: () => state.fastSucceeded,
-      }).then((r) => { if (r && r.ok) state.mainSucceeded = true; return r; })
-        .catch((e) => { throw e; });
+      const pA = downloadPackage(candidates, fullPath, expectedSize, emitA)
+        .catch((e) => ({ ok: false, error: e.message || String(e) }));
+      const pB = downloadPackageFast(candidates, fastPath, expectedSize, emitB)
+        .catch((e) => ({ ok: false, error: e.message || String(e) }));
 
-      const pB = downloadPackageFast(candidates, fastPath, expectedSize, emitB, {
-        shouldStop: () => state.mainSucceeded,
-      }).then((r) => { if (r && r.ok) state.fastSucceeded = true; return r; })
-        .catch((e) => { throw e; });
+      const [ra, rb] = await Promise.all([pA, pB]);
 
-      const [ra, rb] = await Promise.allSettled([pA, pB]);
+      const okA = !!(ra && ra.ok);
+      const okB = !!(rb && rb.ok);
 
-      const okA = ra.status === 'fulfilled' && ra.value && ra.value.ok;
-      const okB = rb.status === 'fulfilled' && rb.value && rb.value.ok;
-      const errA = ra.status === 'fulfilled'
-        ? (ra.value && ra.value.error) || '失败'
-        : (ra.reason && ra.reason.message) || '异常';
-      const errB = rb.status === 'fulfilled'
-        ? (rb.value && rb.value.error) || '失败'
-        : (rb.reason && rb.reason.message) || '异常';
+      const threads = {
+        A: { ok: okA, path: fullPath, error: ra.error, skipped: !!ra.skipped },
+        B: { ok: okB, path: fastPath, error: rb.error, skipped: !!rb.skipped },
+      };
 
       if (okA || okB) {
-        const paths = [];
-        if (okA) paths.push(fullPath);
-        if (okB) paths.push(fastPath);
-        emit({ type: 'done', ok: true, message: `下载完成：${paths.join('，')}`, paths });
-        return { ok: true, path: okA ? fullPath : fastPath, paths };
+        const parts = [];
+        if (okA) parts.push(ra.skipped ? `A 已存在 ${fullPath}` : `A 完成 ${fullPath}`);
+        if (okB) parts.push(rb.skipped ? `B 已存在 ${fastPath}` : `B 完成 ${fastPath}`);
+        const message = `下载完成：${parts.join('；')}`;
+        emit({ type: 'done', ok: true, message, threads });
+        return { ok: true, path: okA ? fullPath : fastPath, threads };
       }
 
-      const msg = `两个线程均失败：A=${errA}；B=${errB}`;
-      emit({ type: 'done', ok: false, message: msg });
-      return { ok: false, error: msg };
+      const msg = `两个线程均失败：A=${ra.error || '失败'}；B=${rb.error || '失败'}`;
+      emit({ type: 'done', ok: false, message: msg, threads });
+      return { ok: false, error: msg, threads };
     }
 
     // 非 GitHub：单线路，无速度门限，简单重试
@@ -893,7 +877,10 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
   }
 });
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  ensureFastLinesMigrated();
+  createWindow();
+});
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
