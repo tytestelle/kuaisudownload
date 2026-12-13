@@ -62,12 +62,13 @@
     color: #fff;
     border: none;
     border-radius: 6px;
-    padding: 11px 20px;
+    padding: 11px 18px;
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
     transition: background .15s;
     font-family: inherit;
+    white-space: nowrap;
   }
   .btn:hover { background: #2563eb; }
   .btn:active { background: #1d4ed8; }
@@ -77,9 +78,13 @@
   .btn-secondary:hover { background: #2a3038; }
   .btn-secondary:disabled { background: #20252f; color: #5a6273; }
 
-  .btn-row { display: flex; gap: 10px; margin-top: 4px; }
+  .btn-danger { background: #ef4444; color: #fff; }
+  .btn-danger:hover { background: #dc2626; }
+  .btn-danger:active { background: #b91c1c; }
+  .btn-danger:disabled { background: #2a3038; color: #5a6273; }
 
-  /* 线程进度卡片 */
+  .btn-row { display: flex; gap: 10px; margin-top: 4px; flex-wrap: wrap; }
+
   .thread + .thread { margin-top: 18px; padding-top: 18px; border-top: 1px solid #1a1f27; }
   .thread-head {
     display: flex;
@@ -88,10 +93,11 @@
     margin-bottom: 8px;
     font-size: 12px;
     color: #8b92a0;
+    gap: 10px;
   }
-  .thread-name { font-weight: 600; color: #e8eaed; }
-  .thread-phase { color: #8b92a0; }
-  .thread-percent { font-family: Consolas, monospace; color: #e8eaed; font-weight: 600; }
+  .thread-name { font-weight: 600; color: #e8eaed; flex-shrink: 0; }
+  .thread-phase { color: #8b92a0; flex: 1; text-align: right; }
+  .thread-percent { font-family: Consolas, monospace; color: #e8eaed; font-weight: 600; min-width: 52px; text-align: right; }
 
   .progress-track {
     width: 100%;
@@ -188,6 +194,8 @@
     <div class="btn-row">
       <button id="download" class="btn">开始下载</button>
       <button id="pause" class="btn btn-secondary" disabled>暂停</button>
+      <button id="abort" class="btn btn-danger" disabled>中断未完成线程</button>
+      <button id="reset" class="btn btn-secondary">重置</button>
       <button id="openDir" class="btn btn-secondary">打开目录</button>
     </div>
   </div>
@@ -237,6 +245,8 @@ const dirEl = $('dir');
 const filenameEl = $('filename');
 const downloadBtn = $('download');
 const pauseBtn = $('pause');
+const abortBtn = $('abort');
+const resetBtn = $('reset');
 const browseBtn = $('browse');
 const openDirBtn = $('openDir');
 const logEl = $('log');
@@ -371,6 +381,41 @@ pauseBtn.addEventListener('click', async () => {
   pauseBtn.textContent = paused ? '继续' : '暂停';
 });
 
+// 中断未完成线程
+abortBtn.addEventListener('click', async () => {
+  if (!downloading) return;
+  abortBtn.disabled = true;
+  abortBtn.textContent = '中断中…';
+  try {
+    const aborted = await api.abortIncomplete();
+    if (!aborted || aborted.length === 0) {
+      log('没有正在进行的线程可中断', 'warn');
+      abortBtn.disabled = false;
+      abortBtn.textContent = '中断未完成线程';
+    } else {
+      log(`已中断：${aborted.join('、')}`, 'warn');
+    }
+  } catch (e) {
+    log('中断失败：' + e.message, 'error');
+    abortBtn.disabled = false;
+    abortBtn.textContent = '中断未完成线程';
+  }
+});
+
+// 重置
+resetBtn.addEventListener('click', () => {
+  if (downloading) return;
+  urlEl.value = '';
+  filenameEl.value = '';
+  filenameManuallyEdited = false;
+  logEl.innerHTML = '';
+  resetThreadUI();
+  for (const k of ['A', 'B']) {
+    threads[k].phase.textContent = '等待中';
+  }
+  urlEl.focus();
+});
+
 function resetThreadUI() {
   for (const k of ['A', 'B']) {
     const t = threads[k];
@@ -401,6 +446,9 @@ downloadBtn.addEventListener('click', async () => {
   downloadBtn.textContent = '下载中…';
   pauseBtn.disabled = false;
   pauseBtn.textContent = '暂停';
+  abortBtn.disabled = false;
+  abortBtn.textContent = '中断未完成线程';
+  resetBtn.disabled = true;
   urlEl.disabled = true;
   dirEl.disabled = true;
   filenameEl.disabled = true;
@@ -417,6 +465,9 @@ downloadBtn.addEventListener('click', async () => {
     downloadBtn.textContent = '开始下载';
     pauseBtn.disabled = true;
     pauseBtn.textContent = '暂停';
+    abortBtn.disabled = true;
+    abortBtn.textContent = '中断未完成线程';
+    resetBtn.disabled = false;
     urlEl.disabled = false;
     dirEl.disabled = false;
     filenameEl.disabled = false;
@@ -458,6 +509,11 @@ api.onProgress((msg) => {
           t.fill.style.width = '100%';
           t.percent.textContent = '100.0%';
           t.phase.textContent = r.skipped ? '已存在' : '完成';
+        } else if (r.aborted) {
+          t.phase.textContent = '已中断';
+          t.fill.style.width = '0%';
+          t.percent.textContent = '';
+          t.received.textContent = '';
         } else {
           t.phase.textContent = '失败';
         }
