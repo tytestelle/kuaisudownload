@@ -1,4 +1,4 @@
-// main.js — 像素级复刻 Win-Box 的 UpdateService.ts
+// main.js — 确保能够下载（真实大小探测 + 严格校验）
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron');
 const { Agent, request } = require('undici');
 const {
@@ -10,7 +10,7 @@ const { join, dirname } = require('node:path');
 const { URL } = require('node:url');
 
 // =========================================================================
-// [1] 常量与纯函数
+// [1] 常量
 // =========================================================================
 const GH_ACCEL_PREFIXES = [
   'https://gh-proxy.org/', 'https://gh.acmsz.top/', 'https://xsadwsd.kdns.fr/',
@@ -46,84 +46,45 @@ const ACCEL_PROBE_LIMIT = 56;
 const ACCEL_PROBE_CONCURRENCY = 10;
 const ACCEL_PROBE_BYTES = 96 * 1024;
 const ACCEL_PROBE_MS = 2200;
-
-// 探针参数
 const PROBE_SMALL = { bytes: ACCEL_PROBE_BYTES, ms: ACCEL_PROBE_MS, headersTimeout: 2500 };
 
 const UA = 'Win-Box-Updater';
-
-// ★ 下载阶段速度门限：10 秒窗口平均 < 1 MiB/s 触发换线
-const MIN_DOWNLOAD_BPS = 1024 * 1024;   // 1 MiB/s
-const SPEED_WINDOW_MS = 10000;          // 10 秒滚动窗口
-
-// ★ 进度超过 90% 后不再因速度慢切线路（保证临近完成时坚持原线路跑完）
-const NEAR_DONE_RATIO = 0.9;
-
-// ★ 连续 N 次速度不达标后，使用上次记录的快速线路兜底
-const SLOW_SWITCH_FALLBACK_THRESHOLD = 3;
-
-// 记住的最快线路（持久化到用户数据目录）
+const MIN_DOWNLOAD_BPS = 1024 * 1024;      // 下载 10s 窗口均速 < 1 MiB/s → 换线
+const SPEED_WINDOW_MS = 10000;
+const NEAR_DONE_RATIO = 0.9;               // 进度 >90% 不再因慢切
+const SLOW_SWITCH_FALLBACK_THRESHOLD = 3;  // 累计 3 次不达标 → 用记住的线路兜底
 const PREF_FILE_NAME = 'preferred-line.json';
 
-// =========================================================================
-// [2] 网络代理调度器
-// =========================================================================
-const agent = new Agent({ connect: { timeout: 20000 } });
-function dispatchChain(url, agentInstance) {
-  return [agentInstance];
-}
+// ★ 早期拦截：content-length 低于真实大小的这个比例 → 判定为错误页
+const SIZE_MISMATCH_EARLY_RATIO = 0.9;
 
 // =========================================================================
-// [3] 辅助函数
+// [2] 调度器 & 工具
 // =========================================================================
+const agent = new Agent({ connect: { timeout: 20000 } });
+function dispatchChain(url, a) { return [a]; }
+
+function formatBytes(n) {
+  if (!n) return '0 B';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(i === 0 ? 0 : 1)} ${u[i]}`;
+}
+
 function buildAccelUrls(url, prefixes = GH_ACCEL_PREFIXES) {
   const raw = (url || '').trim();
   if (!raw) return [];
-  const out = [];
-  const seen = new Set();
+  const out = [], seen = new Set();
   for (const p of prefixes) {
     const pre = p.endsWith('/') ? p : p + '/';
     const u = pre + raw;
     if (!seen.has(u)) { seen.add(u); out.push(u); }
   }
-  if (!seen.has(raw)) { out.push(raw); }
+  if (!seen.has(raw)) out.push(raw);
   return out;
 }
-
-function hostOf(url) {
-  return url.replace(/^https?:\/\//, '').split('/')[0];
-}
-
-// ---- 记住线路的持久化 ----
-function prefFilePath() {
-  return join(app.getPath('userData'), PREF_FILE_NAME);
-}
-
-function loadPreferredPrefix() {
-  try {
-    const p = prefFilePath();
-    if (!existsSync(p)) return null;
-    const j = JSON.parse(readFileSync(p, 'utf8'));
-    return typeof j.prefix === 'string' && j.prefix ? j.prefix : null;
-  } catch {
-    return null;
-  }
-}
-
-function savePreferredPrefix(prefix, host) {
-  try {
-    mkdirSync(app.getPath('userData'), { recursive: true });
-    writeFileSync(prefFilePath(), JSON.stringify({
-      prefix,
-      host: host || hostOf(prefix),
-      savedAt: new Date().toISOString(),
-    }, null, 2), 'utf8');
-    return true;
-  } catch {
-    return false;
-  }
-}
-
+function hostOf(url) { return url.replace(/^https?:\/\//, '').split('/')[0]; }
 function prefixOfUrl(url) {
   for (const p of GH_ACCEL_PREFIXES) {
     const pre = p.endsWith('/') ? p : p + '/';
@@ -132,15 +93,92 @@ function prefixOfUrl(url) {
   return null;
 }
 
+// ---- 记住线路的持久化 ----
+function prefFilePath() { return join(app.getPath('userData'), PREF_FILE_NAME); }
+function loadPreferredPrefix() {
+  try {
+    const p = prefFilePath();
+    if (!existsSync(p)) return null;
+    const j = JSON.parse(readFileSync(p, 'utf8'));
+    return typeof j.prefix === 'string' && j.prefix ? j.prefix : null;
+  } catch { return null; }
+}
+function savePreferredPrefix(prefix, host) {
+  try {
+    mkdirSync(app.getPath('userData'), { recursive: true });
+    writeFileSync(prefFilePath(), JSON.stringify({
+      prefix, host: host || hostOf(prefix), savedAt: new Date().toISOString(),
+    }, null, 2), 'utf8');
+    return true;
+  } catch { return false; }
+}
+
 // =========================================================================
-// [4] 测速：只挑「响应时间最短」的线路（不看速度门槛）
+// [3] ★ 探测真实文件大小（跟随重定向，优先 Range 0-0）
+// 返回 { size, status, finalUrl }；size=0 表示探测失败
+// =========================================================================
+async function probeRemoteSize(startUrl) {
+  let url = startUrl;
+  for (let depth = 0; depth < 8; depth++) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 15000);
+    let res;
+    try {
+      res = await request(url, {
+        method: 'GET',
+        headers: { 'User-Agent': UA, Range: 'bytes=0-0' },
+        headersTimeout: 10000,
+        bodyTimeout: 12000,
+        signal: ac.signal,
+        dispatcher: dispatchChain(url, agent)[0],
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      return { size: 0, status: 0, finalUrl: url, error: String(e.message || e) };
+    }
+    clearTimeout(timer);
+
+    // 立即丢弃 body（避免把整个文件拖下来）
+    try {
+      if (res.body) {
+        res.body.on('error', () => {});
+        if (typeof res.body.destroy === 'function') res.body.destroy();
+      }
+    } catch {}
+
+    // 跟随重定向
+    if (res.statusCode >= 300 && res.statusCode < 400) {
+      const loc = res.headers['location'];
+      if (loc) {
+        try { url = new URL(String(loc), url).toString(); }
+        catch { return { size: 0, status: res.statusCode, finalUrl: url }; }
+        continue;
+      }
+    }
+
+    // content-range: bytes 0-0/123456 或 bytes */123456（416）
+    const cr = res.headers['content-range'];
+    if (cr) {
+      const m = /bytes\s+(?:\d+-\d+|\*)\/(\d+)/i.exec(String(cr));
+      if (m) return { size: Number(m[1]), status: res.statusCode, finalUrl: url };
+    }
+    // 200 时用 content-length
+    if (res.statusCode === 200) {
+      const cl = Number(res.headers['content-length']);
+      return { size: cl > 0 ? cl : 0, status: 200, finalUrl: url };
+    }
+    return { size: 0, status: res.statusCode, finalUrl: url };
+  }
+  return { size: 0, status: 0, finalUrl: url };
+}
+
+// =========================================================================
+// [4] 测速（按响应时间 TTFB 升序，无门槛）
 // =========================================================================
 async function probeSpeed(url, opts) {
   const ac = new AbortController();
   const t0 = Date.now();
-  let first = 0;
-  let bytes = 0;
-  let ok = false;
+  let first = 0, bytes = 0, ok = false;
   try {
     const res = await request(url, {
       method: 'GET',
@@ -160,11 +198,7 @@ async function probeSpeed(url, opts) {
       res.body.on('data', (c) => {
         if (!first) first = Date.now();
         bytes += c.length;
-        if (bytes >= opts.bytes) {
-          clearTimeout(timer);
-          ac.abort();
-          resolve();
-        }
+        if (bytes >= opts.bytes) { clearTimeout(timer); ac.abort(); resolve(); }
       });
       res.body.on('end', () => { clearTimeout(timer); resolve(); });
       res.body.on('error', () => { clearTimeout(timer); resolve(); });
@@ -181,11 +215,8 @@ async function collectSamples(urls, opts, concurrency) {
   const worker = async () => {
     while (cursor < urls.length) {
       const i = cursor++;
-      try {
-        got[i] = await probeSpeed(urls[i], opts);
-      } catch {
-        got[i] = { url: urls[i], bytes: 0, ms: 0, ok: false, ttfb: 0 };
-      }
+      try { got[i] = await probeSpeed(urls[i], opts); }
+      catch { got[i] = { url: urls[i], bytes: 0, ms: 0, ok: false, ttfb: 0 }; }
     }
   };
   await Promise.race([
@@ -195,11 +226,6 @@ async function collectSamples(urls, opts, concurrency) {
   return urls.map((u, i) => got[i] ?? { url: u, bytes: 0, ms: 0, ok: false, ttfb: 0 });
 }
 
-/**
- * 测速并排序：**只按响应时间（TTFB）从低到高**排列，无速度门槛、无重测次数限制。
- * - 只要有一条线路能收到字节，就用它（响应最快的排最前）
- * - 若全部不可用，按原顺序返回（让下载主流程去尝试）
- */
 async function speedTest(urls, emit) {
   if (!urls || urls.length === 0) return [];
   if (urls.length === 1) return urls;
@@ -209,8 +235,6 @@ async function speedTest(urls, emit) {
   emit({ type: 'phase', text: `正在为 ${pool.length} 条下载线路测速（按响应时间排序）…` });
 
   const samples = await collectSamples(pool, PROBE_SMALL, ACCEL_PROBE_CONCURRENCY);
-
-  // 按 TTFB 升序：响应最快的排最前
   const alive = samples
     .filter((s) => s.ok && s.bytes > 0)
     .sort((a, b) => (a.ttfb || 999999) - (b.ttfb || 999999));
@@ -220,27 +244,21 @@ async function speedTest(urls, emit) {
   }
 
   if (alive.length === 0) {
-    emit({ type: 'log', text: `测速：${pool.length} 条候选全部不可用（改按原顺序尝试下载）` });
+    emit({ type: 'log', text: `测速：全部无响应（按原顺序尝试）` });
     return [...pool, ...rest];
   }
 
-  // 排序：存活（按 TTFB 升序） → 探测无响应 → 未进 pool
   const ranked = [
     ...alive.map((s) => s.url),
-    ...samples.filter((s) => s.ok && s.bytes > 0 && !alive.includes(s)).map((s) => s.url),
-    ...samples.filter((s) => !s.ok || s.bytes <= 0).map((s) => s.url),
+    ...samples.filter((s) => !alive.includes(s)).map((s) => s.url),
     ...rest,
   ];
-
-  emit({
-    type: 'log',
-    text: `→ 响应最快：${hostOf(alive[0].url)}（${alive[0].ttfb}ms）`,
-  });
+  emit({ type: 'log', text: `→ 响应最快：${hostOf(alive[0].url)}（${alive[0].ttfb}ms）` });
   return [...new Set(ranked)];
 }
 
 // =========================================================================
-// [5] 下载
+// [5] 下载（含真实大小校验）
 // =========================================================================
 async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
   const { minSpeedBps = 0, speedWindowMs = SPEED_WINDOW_MS } = opts;
@@ -258,6 +276,7 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     dispatcher: dispatchChain(url, agent)[0],
   });
 
+  // 跟随重定向
   const loc = res.headers['location'];
   if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
     await res.body.dump();
@@ -270,42 +289,54 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     throw new Error(`HTTP ${res.statusCode}`);
   }
 
-  const total = Number(res.headers['content-length']) || expectSize || 0;
-  let received = 0;
-  let lastT = Date.now();
-  let lastB = 0;
-  let speed = 0;
+  const total = Number(res.headers['content-length']) || 0;
+  const contentType = String(res.headers['content-type'] || '');
+
+  // ★ 早期拦截 1：content-length 明显小于真实大小 → 错误页
+  if (expectSize > 0 && total > 0 && total < expectSize * SIZE_MISMATCH_EARLY_RATIO) {
+    try { res.body.destroy(); } catch {}
+    throw Object.assign(
+      new Error(`响应 ${formatBytes(total)} 远小于真实大小 ${formatBytes(expectSize)}（疑似错误页）`),
+      { sizeMismatch: true },
+    );
+  }
+
+  // ★ 早期拦截 2：expectSize 未知 + HTML/JSON 小响应 → 错误页
+  if (
+    expectSize === 0 && total > 0 && total < 65536 &&
+    /text\/html|application\/json/i.test(contentType)
+  ) {
+    try { res.body.destroy(); } catch {}
+    throw Object.assign(
+      new Error(`响应为 ${contentType}（${formatBytes(total)}），疑似错误页`),
+      { sizeMismatch: true },
+    );
+  }
+
+  let received = 0, lastT = Date.now(), lastB = 0, speed = 0;
+  const displayTotal = total || expectSize || 0;
 
   res.body.on('data', (chunk) => {
     received += chunk.length;
     const now = Date.now();
     if (now - lastT >= 300) {
       speed = Math.round(((received - lastB) * 1000) / (now - lastT));
-      lastT = now;
-      lastB = received;
-      const percent = total ? Math.min(99, Math.floor((received * 100) / total)) : 0;
-      emit({ type: 'progress', received, total, percent, speed });
+      lastT = now; lastB = received;
+      const percent = displayTotal ? Math.min(99, Math.floor((received * 100) / displayTotal)) : 0;
+      emit({ type: 'progress', received, total: displayTotal, percent, speed });
     }
   });
 
-  // 滚动窗口速度监控：10s 内均速 < 1 MB/s 触发换线
-  // ★ 但进度 > 90% 后不再判定，让原线路跑完
+  // 滚动窗口速度监控（>90% 忽略）
   if (minSpeedBps > 0) {
-    const t0 = Date.now();
-    const samples = [{ t: t0, bytes: 0 }];
+    const samples = [{ t: Date.now(), bytes: 0 }];
     speedCheck = setInterval(() => {
       if (abortedBySpeed) return;
-
-      // 接近完成（>90%）：忽略速度门限
       if (total > 0 && received / total > NEAR_DONE_RATIO) return;
-
       const now = Date.now();
       samples.push({ t: now, bytes: received });
-      while (samples.length > 2 && now - samples[0].t > speedWindowMs) {
-        samples.shift();
-      }
-      const oldest = samples[0];
-      const elapsed = now - oldest.t;
+      while (samples.length > 2 && now - samples[0].t > speedWindowMs) samples.shift();
+      const oldest = samples[0], elapsed = now - oldest.t;
       if (samples.length >= 2 && elapsed >= speedWindowMs * 0.9) {
         const bps = ((received - oldest.bytes) * 1000) / elapsed;
         if (bps < minSpeedBps) {
@@ -322,10 +353,7 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     await pipeline(res.body, ws);
   } catch (e) {
     if (abortedBySpeed) {
-      const err = new Error(
-        `平均速度持续低于 ${(minSpeedBps / 1024 / 1024).toFixed(1)} MB/s（${speedWindowMs / 1000}s 窗口），触发换线路`
-      );
-      err.code = 'SPEED_TOO_LOW';
+      const err = new Error(`平均速度持续低于 ${(minSpeedBps / 1024 / 1024).toFixed(1)} MB/s（${speedWindowMs / 1000}s 窗口），触发换线路`);
       err.abortedBySpeed = true;
       throw err;
     }
@@ -334,10 +362,21 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     if (speedCheck) { clearInterval(speedCheck); speedCheck = null; }
   }
 
-  if (total && received !== total) {
-    emit({ type: 'log', text: `更新下载：字节数不符（收到 ${received} / 预期 ${total}）` });
+  // ★ 最终校验
+  if (expectSize > 0 && received !== expectSize) {
+    throw Object.assign(
+      new Error(`下载大小不符：收到 ${formatBytes(received)}，期望 ${formatBytes(expectSize)}`),
+      { sizeMismatch: true },
+    );
   }
-  emit({ type: 'progress', received, total: total || received, percent: 100, speed });
+  if (expectSize === 0 && total > 0 && received !== total) {
+    throw Object.assign(
+      new Error(`下载不完整：${received}/${total}`),
+      { sizeMismatch: true },
+    );
+  }
+
+  emit({ type: 'progress', received, total: displayTotal || received, percent: 100, speed });
 }
 
 async function downloadPackage(accelUrls, dest, expectSize, emit) {
@@ -353,25 +392,17 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
 
   let lastErr = '下载失败';
 
-  // ★ 读取上次记住的最快线路
   const savedPrefix = loadPreferredPrefix();
-  const savedUrl = savedPrefix
-    ? accelUrls.find((u) => u.startsWith(savedPrefix))
-    : null;
+  const savedUrl = savedPrefix ? accelUrls.find((u) => u.startsWith(savedPrefix)) : null;
+  if (savedUrl) emit({ type: 'log', text: `已记住线路：${hostOf(savedUrl)}，直接使用` });
 
-  if (savedUrl) {
-    emit({ type: 'log', text: `已记住线路：${hostOf(savedUrl)}（${savedPrefix}），直接使用` });
-  }
-
-  // ★ 有记住的线路：直接用它开始下载（跳过初始测速）
-  //   没有：测速按响应时间从低到高排序
+  // 有记住线路 → 直接用它开始；否则按响应时间排序
   let urls;
   if (savedUrl) {
     urls = [savedUrl, ...accelUrls.filter((u) => u !== savedUrl)];
   } else {
-    try {
-      urls = await speedTest(accelUrls, emit);
-    } catch (e) {
+    try { urls = await speedTest(accelUrls, emit); }
+    catch (e) {
       emit({ type: 'log', text: `测速失败（按原顺序）：${e.message}` });
       urls = accelUrls.slice();
     }
@@ -379,17 +410,18 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
 
   let remaining = urls.slice();
   let round = 0;
-  let slowSwitchCount = 0;       // 累计速度不达标导致的换线次数
-  let savedUrlRetryCount = 0;    // 记住的线路被兜底重试的次数
+  let slowSwitchCount = 0;
+  let savedUrlRetryCount = 0;
   const MAX_SAVED_RETRY = 2;
+  let totalAttempts = 0;
+  let hinted = false;
 
   while (true) {
     if (remaining.length === 0) {
       round++;
       emit({ type: 'log', text: `全部线路已尝试，重新测速开始第 ${round} 轮（无限制重试）…` });
-      try {
-        remaining = await speedTest(urls, emit);
-      } catch (e) {
+      try { remaining = await speedTest(urls, emit); }
+      catch (e) {
         emit({ type: 'log', text: `重新测速失败（按原顺序）：${e.message}` });
         remaining = urls.slice();
       }
@@ -402,6 +434,7 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
 
     const url = remaining.shift();
     const host = hostOf(url);
+    totalAttempts++;
     emit({ type: 'log', text: `更新下载：尝试 ${host}` });
     emit({ type: 'phase', text: `下载中 · ${host}` });
 
@@ -410,6 +443,16 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
         minSpeedBps: MIN_DOWNLOAD_BPS,
         speedWindowMs: SPEED_WINDOW_MS,
       });
+
+      // 落盘二次校验
+      const actualSize = statSync(part).size;
+      if (expectSize > 0 && actualSize !== expectSize) {
+        throw Object.assign(
+          new Error(`落盘大小不符：${formatBytes(actualSize)} ≠ ${formatBytes(expectSize)}`),
+          { sizeMismatch: true },
+        );
+      }
+
       rmSync(dest, { force: true });
       renameSync(part, dest);
 
@@ -420,7 +463,7 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
         }
       }
 
-      emit({ type: 'log', text: `更新下载：完成 ${dest}（源 ${host}）` });
+      emit({ type: 'log', text: `更新下载：完成 ${dest}（源 ${host}，${formatBytes(actualSize)}）` });
       emit({ type: 'done', ok: true, message: `下载完成：${dest}` });
       return { ok: true, path: dest };
     } catch (e) {
@@ -429,27 +472,18 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
 
       if (e.abortedBySpeed) {
         slowSwitchCount++;
-        emit({
-          type: 'log',
-          text: `⚡ ${host} 10s 内平均速度 < ${(MIN_DOWNLOAD_BPS / 1024 / 1024).toFixed(1)} MB/s，准备换线路（累计 ${slowSwitchCount} 次）`,
-        });
+        emit({ type: 'log', text: `⚡ ${host} 10s 均速 < 1 MB/s，准备换线（累计 ${slowSwitchCount} 次）` });
 
-        // ★ 累计 3 次速度不达标 → 使用记住的线路兜底
         if (
           slowSwitchCount >= SLOW_SWITCH_FALLBACK_THRESHOLD &&
-          savedUrl &&
-          url !== savedUrl &&
+          savedUrl && url !== savedUrl &&
           !remaining.includes(savedUrl) &&
           savedUrlRetryCount < MAX_SAVED_RETRY
         ) {
-          emit({
-            type: 'log',
-            text: `⚠ 已累计 ${slowSwitchCount} 次速度不达标，回到记住的快速线路兜底：${hostOf(savedUrl)}`,
-          });
+          emit({ type: 'log', text: `⚠ 累计 ${slowSwitchCount} 次不达标，回到记住线路：${hostOf(savedUrl)}` });
           remaining.unshift(savedUrl);
           savedUrlRetryCount++;
         } else {
-          // 正常换线：按响应时间重新测速
           emit({ type: 'log', text: `重新测速中…` });
           try {
             const ranked = await speedTest([...remaining, url], emit);
@@ -459,8 +493,18 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
             remaining.push(url);
           }
         }
+      } else if (e.sizeMismatch) {
+        emit({ type: 'log', text: `✗ ${host} 大小异常：${lastErr}` });
+        if (!hinted && totalAttempts >= 8) {
+          hinted = true;
+          emit({ type: 'log', text: `⚠ 已尝试 ${totalAttempts} 次仍未成功，请确认下载地址是有效的文件直链（GitHub 必须是 /releases/download/... 形式，而不是 release 页面）` });
+        }
       } else {
         emit({ type: 'log', text: `更新下载失败（${host}）：${lastErr}` });
+        if (!hinted && totalAttempts >= 12) {
+          hinted = true;
+          emit({ type: 'log', text: `⚠ 已尝试 ${totalAttempts} 次，请检查网络或下载地址` });
+        }
       }
     }
   }
@@ -476,19 +520,12 @@ let mainWindow = null;
 
 function createWindow() {
   Menu.setApplicationMenu(null);
-
   mainWindow = new BrowserWindow({
-    width: 820,
-    height: 720,
-    minWidth: 700,
-    minHeight: 620,
-    backgroundColor: '#0f1115',
-    title: '下载加速器',
-    autoHideMenuBar: true,
+    width: 820, height: 720, minWidth: 700, minHeight: 620,
+    backgroundColor: '#0f1115', title: '下载加速器', autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
+      contextIsolation: true, nodeIntegration: false,
     },
   });
   mainWindow.loadFile(join(__dirname, 'index.html'));
@@ -503,22 +540,17 @@ ipcMain.handle('select-dir', async () => {
 
 ipcMain.handle('open-dir', async (_e, dirPath) => {
   if (!dirPath) return '路径为空';
-  try {
-    const err = await shell.openPath(dirPath);
-    return err || null;
-  } catch (e) {
-    return e.message || String(e);
-  }
+  try { return (await shell.openPath(dirPath)) || null; }
+  catch (e) { return e.message || String(e); }
 });
 
 ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
   const emit = (msg) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('progress', msg);
-    }
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('progress', msg);
   };
 
-  let rawUrl = url.trim();
+  // 抽回原始地址（若用户粘贴了带加速前缀的链接）
+  let rawUrl = (url || '').trim();
   for (const scheme of ['https://github.com/', 'http://github.com/']) {
     const i = rawUrl.indexOf(scheme);
     if (i > 0) {
@@ -530,10 +562,10 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
 
   const isGithub = /^https?:\/\/(www\.)?github\.com\//i.test(rawUrl)
     || /githubusercontent\.com/i.test(rawUrl);
-
   const candidates = isGithub ? buildAccelUrls(rawUrl) : [rawUrl];
+
   emit({ type: 'log', text: `原始地址：${rawUrl}` });
-  emit({ type: 'log', text: `候选线路：${candidates.length} 条（含直连兜底）` });
+  emit({ type: 'log', text: `候选线路：${candidates.length} 条` });
   emit({ type: 'log', text: '' });
 
   const fullPath = join(dest, filename);
@@ -541,17 +573,65 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
   emit({ type: 'log', text: '' });
 
   try {
-    if (isGithub) {
-      return await downloadPackage(candidates, fullPath, 0, emit);
+    // ★ 探测真实大小（优先直连；直连失败再用代理探测）
+    emit({ type: 'phase', text: `探测文件真实大小…` });
+    let expectedSize = 0;
+
+    const direct = await probeRemoteSize(rawUrl);
+    if (direct.status === 404) {
+      throw new Error(`文件不存在（直连返回 HTTP 404），请检查下载地址`);
     }
-    // 非 GitHub 普通链接：单线路，无速度门限、无续传
+    if ((direct.status === 200 || direct.status === 206) && direct.size >= 512) {
+      expectedSize = direct.size;
+      emit({ type: 'log', text: `文件真实大小：${formatBytes(expectedSize)}（直连探测）` });
+    } else {
+      // 代理探测（最多 3 条）
+      for (const u of candidates.slice(0, 3)) {
+        if (u === rawUrl) continue;
+        const p = await probeRemoteSize(u);
+        if ((p.status === 200 || p.status === 206) && p.size >= 512) {
+          expectedSize = p.size;
+          emit({ type: 'log', text: `文件真实大小：${formatBytes(expectedSize)}（代理探测）` });
+          break;
+        }
+      }
+    }
+    if (!expectedSize) {
+      emit({ type: 'log', text: `⚠ 无法探测真实大小，将只做 content-length 自洽校验` });
+    }
+    emit({ type: 'log', text: '' });
+
+    if (isGithub) {
+      return await downloadPackage(candidates, fullPath, expectedSize, emit);
+    }
+
+    // 非 GitHub：单线路，无速度门限，但做大小校验 + 简单重试
     const part = fullPath + '.part';
-    rmSync(part, { force: true });
-    await downloadOne(rawUrl, part, 0, emit, 0);
-    rmSync(fullPath, { force: true });
-    renameSync(part, fullPath);
-    emit({ type: 'done', ok: true, message: `下载完成：${fullPath}` });
-    return { ok: true, path: fullPath };
+    let attempts = 0;
+    while (true) {
+      attempts++;
+      rmSync(part, { force: true });
+      try {
+        await downloadOne(rawUrl, part, expectedSize, emit, 0, { minSpeedBps: 0 });
+        const sz = statSync(part).size;
+        if (expectedSize > 0 && sz !== expectedSize) {
+          throw Object.assign(
+            new Error(`落盘大小不符：${formatBytes(sz)} ≠ ${formatBytes(expectedSize)}`),
+            { sizeMismatch: true },
+          );
+        }
+        rmSync(fullPath, { force: true });
+        renameSync(part, fullPath);
+        emit({ type: 'done', ok: true, message: `下载完成：${fullPath}` });
+        return { ok: true, path: fullPath };
+      } catch (e) {
+        rmSync(part, { force: true });
+        emit({ type: 'log', text: `非 GitHub 下载失败（第 ${attempts} 次）：${e.message}` });
+        if (e.sizeMismatch) throw e;       // 大小不符是硬错误，重试无用
+        if (attempts >= 5) throw e;        // 网络类错误最多重试 5 次
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
   } catch (e) {
     emit({ type: 'done', ok: false, message: e.message || String(e) });
     return { ok: false, error: e.message };
@@ -559,11 +639,9 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
 });
 
 app.whenReady().then(createWindow);
-
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
-
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow();
 });
