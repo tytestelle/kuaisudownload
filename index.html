@@ -75,21 +75,23 @@
 
   .btn-secondary { background: #20252f; color: #e8eaed; }
   .btn-secondary:hover { background: #2a3038; }
-  .btn-danger { background: #ef4444; }
-  .btn-danger:hover { background: #dc2626; }
+  .btn-secondary:disabled { background: #20252f; color: #5a6273; }
 
   .btn-row { display: flex; gap: 10px; margin-top: 4px; }
 
-  .status-row {
+  /* 线程进度卡片 */
+  .thread + .thread { margin-top: 18px; padding-top: 18px; border-top: 1px solid #1a1f27; }
+  .thread-head {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-top: 20px;
     margin-bottom: 8px;
     font-size: 12px;
     color: #8b92a0;
   }
-  .status-row .percent { font-family: Consolas, monospace; color: #e8eaed; font-weight: 600; }
+  .thread-name { font-weight: 600; color: #e8eaed; }
+  .thread-phase { color: #8b92a0; }
+  .thread-percent { font-family: Consolas, monospace; color: #e8eaed; font-weight: 600; }
 
   .progress-track {
     width: 100%;
@@ -105,6 +107,7 @@
     border-radius: 4px;
     transition: width .2s ease;
   }
+  .progress-fill.b { background: linear-gradient(90deg, #10b981, #34d399); }
 
   .detail-row {
     display: flex;
@@ -160,7 +163,7 @@
 <body>
   <header>
     <h1>下载加速器</h1>
-    <p>undici + stream.pipeline · 两段测速 · 自动优选线路</p>
+    <p>双线程：A 测速优选线路 · B 快速线路直连（文件名 +s）</p>
   </header>
 
   <div class="card">
@@ -184,17 +187,36 @@
 
     <div class="btn-row">
       <button id="download" class="btn">开始下载</button>
+      <button id="pause" class="btn btn-secondary" disabled>暂停</button>
       <button id="openDir" class="btn btn-secondary">打开目录</button>
     </div>
+  </div>
 
-    <div class="status-row">
-      <span id="phase">就绪</span>
-      <span id="percent" class="percent"></span>
+  <div class="card">
+    <div class="thread">
+      <div class="thread-head">
+        <span class="thread-name">A · 测速优选线路</span>
+        <span id="phaseA" class="thread-phase">等待中</span>
+        <span id="percentA" class="thread-percent"></span>
+      </div>
+      <div class="progress-track"><div id="fillA" class="progress-fill"></div></div>
+      <div class="detail-row">
+        <span id="receivedA"></span>
+        <span id="speedA" class="speed"></span>
+      </div>
     </div>
-    <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
-    <div class="detail-row">
-      <span id="received"></span>
-      <span id="speed" class="speed"></span>
+
+    <div class="thread">
+      <div class="thread-head">
+        <span class="thread-name">B · 快速线路直连（文件名 +s）</span>
+        <span id="phaseB" class="thread-phase">等待中</span>
+        <span id="percentB" class="thread-percent"></span>
+      </div>
+      <div class="progress-track"><div id="fillB" class="progress-fill b"></div></div>
+      <div class="detail-row">
+        <span id="receivedB"></span>
+        <span id="speedB" class="speed"></span>
+      </div>
     </div>
   </div>
 
@@ -214,16 +236,24 @@ const urlEl = $('url');
 const dirEl = $('dir');
 const filenameEl = $('filename');
 const downloadBtn = $('download');
+const pauseBtn = $('pause');
 const browseBtn = $('browse');
 const openDirBtn = $('openDir');
-const phaseEl = $('phase');
-const percentEl = $('percent');
-const progressFill = $('progressFill');
-const receivedEl = $('received');
-const speedEl = $('speed');
 const logEl = $('log');
 
+const threads = {
+  A: {
+    phase: $('phaseA'), percent: $('percentA'),
+    fill: $('fillA'), received: $('receivedA'), speed: $('speedA'),
+  },
+  B: {
+    phase: $('phaseB'), percent: $('percentB'),
+    fill: $('fillB'), received: $('receivedB'), speed: $('speedB'),
+  },
+};
+
 let downloading = false;
+let paused = false;
 let filenameManuallyEdited = false;
 
 // ---- 持久化配置（只记目录，不记文件名）----
@@ -252,7 +282,7 @@ function log(text, cls = 'info') {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
-// ---- 从 URL 提取文件名（增强版）----
+// ---- 从 URL 提取文件名 ----
 function guessFilename(url) {
   if (!url) return '';
   try {
@@ -265,7 +295,6 @@ function guessFilename(url) {
     let pathname = u.pathname.replace(/\/+$/, '');
     let name = pathname.split('/').filter(Boolean).pop() || '';
 
-    // 路径没文件名时，尝试从查询参数里找
     if (!name) {
       const queryKeys = ['filename', 'file', 'name', 'download'];
       for (const key of queryKeys) {
@@ -274,10 +303,8 @@ function guessFilename(url) {
       }
     }
 
-    // URL 解码（中文、空格、%20 等）
     try { name = decodeURIComponent(name); } catch {}
 
-    // Windows 文件名非法字符替换
     name = name.replace(/[\\/:*?"<>|]/g, '_').trim();
 
     return name;
@@ -290,7 +317,6 @@ function guessFilename(url) {
 const cfg = loadConfig();
 if (cfg.dir) dirEl.value = cfg.dir;
 
-// ---- URL 变化时自动填文件名 ----
 function syncFilenameFromUrl() {
   if (filenameManuallyEdited) return;
   const url = urlEl.value.trim();
@@ -303,14 +329,12 @@ urlEl.addEventListener('input', syncFilenameFromUrl);
 urlEl.addEventListener('paste', () => setTimeout(syncFilenameFromUrl, 0));
 urlEl.addEventListener('change', syncFilenameFromUrl);
 
-// 用户手动改过文件名之后，不再自动覆盖
 filenameEl.addEventListener('input', () => {
   if (document.activeElement === filenameEl) {
     filenameManuallyEdited = true;
   }
 });
 
-// 清空 URL → 重置手动标记，下次粘贴新链接继续自动填
 urlEl.addEventListener('input', () => {
   if (!urlEl.value.trim()) {
     filenameManuallyEdited = false;
@@ -327,7 +351,6 @@ browseBtn.addEventListener('click', async () => {
   }
 });
 
-// ★ 打开目录：走主进程 shell.openPath
 openDirBtn.addEventListener('click', async () => {
   const d = dirEl.value.trim();
   if (!d) {
@@ -340,6 +363,25 @@ openDirBtn.addEventListener('click', async () => {
   }
 });
 
+// 暂停 / 继续
+pauseBtn.addEventListener('click', async () => {
+  if (!downloading) return;
+  paused = !paused;
+  try { await api.setPaused(paused); } catch {}
+  pauseBtn.textContent = paused ? '继续' : '暂停';
+});
+
+function resetThreadUI() {
+  for (const k of ['A', 'B']) {
+    const t = threads[k];
+    t.phase.textContent = '准备中…';
+    t.percent.textContent = '';
+    t.fill.style.width = '0%';
+    t.received.textContent = '';
+    t.speed.textContent = '';
+  }
+}
+
 downloadBtn.addEventListener('click', async () => {
   if (downloading) return;
 
@@ -351,29 +393,30 @@ downloadBtn.addEventListener('click', async () => {
   if (!dir) { alert('请先选择保存目录'); return; }
   if (!filename) { alert('无法从链接提取文件名，请手动填写'); return; }
 
-  // 只保存目录
   saveConfig({ dir });
 
   downloading = true;
+  paused = false;
   downloadBtn.disabled = true;
   downloadBtn.textContent = '下载中…';
+  pauseBtn.disabled = false;
+  pauseBtn.textContent = '暂停';
   urlEl.disabled = true;
   dirEl.disabled = true;
   filenameEl.disabled = true;
   logEl.innerHTML = '';
-  progressFill.style.width = '0%';
-  percentEl.textContent = '0.0%';
-  phaseEl.textContent = '准备中…';
-  receivedEl.textContent = '';
-  speedEl.textContent = '';
+  resetThreadUI();
   log('='.repeat(60));
 
   try {
     await api.startDownload({ url, dest: dir, filename });
   } finally {
     downloading = false;
+    paused = false;
     downloadBtn.disabled = false;
     downloadBtn.textContent = '开始下载';
+    pauseBtn.disabled = true;
+    pauseBtn.textContent = '暂停';
     urlEl.disabled = false;
     dirEl.disabled = false;
     filenameEl.disabled = false;
@@ -383,7 +426,7 @@ downloadBtn.addEventListener('click', async () => {
 // ---- IPC 消息处理 ----
 api.onProgress((msg) => {
   if (msg.type === 'log') {
-    const cls = msg.text.startsWith('✗') || msg.text.startsWith('失败')
+    const cls = msg.text.startsWith('✗') || msg.text.includes('失败')
       ? 'error'
       : msg.text.startsWith('⚠') ? 'warn'
       : msg.text.startsWith('✓') || msg.text.startsWith('→ 最快') ? 'success'
@@ -391,30 +434,38 @@ api.onProgress((msg) => {
       : 'info';
     log(msg.text, cls);
   } else if (msg.type === 'phase') {
-    phaseEl.textContent = msg.text;
+    const t = threads[msg.thread];
+    if (t) t.phase.textContent = msg.text;
   } else if (msg.type === 'progress') {
+    const t = threads[msg.thread];
+    if (!t) return;
     const { received, total, percent, speed } = msg;
     if (total > 0) {
-      progressFill.style.width = percent + '%';
-      percentEl.textContent = percent.toFixed(1) + '%';
-      receivedEl.textContent = `${human(received)} / ${human(total)}`;
+      t.fill.style.width = percent + '%';
+      t.percent.textContent = percent.toFixed(1) + '%';
+      t.received.textContent = `${human(received)} / ${human(total)}`;
     } else {
-      receivedEl.textContent = human(received);
+      t.received.textContent = human(received);
     }
-    speedEl.textContent = speed > 0 ? human(speed) + '/s' : '';
+    t.speed.textContent = speed > 0 ? human(speed) + '/s' : '';
   } else if (msg.type === 'done') {
-    if (msg.ok) {
-      progressFill.style.width = '100%';
-      percentEl.textContent = '100.0%';
-      phaseEl.textContent = '下载完成';
-      speedEl.textContent = '';
-      log('');
-      log(msg.message, 'success');
-    } else {
-      phaseEl.textContent = '下载失败';
-      log('');
-      log(msg.message, 'error');
+    if (msg.threads) {
+      for (const k of ['A', 'B']) {
+        const r = msg.threads[k];
+        const t = threads[k];
+        if (!r || !t) continue;
+        if (r.ok) {
+          t.fill.style.width = '100%';
+          t.percent.textContent = '100.0%';
+          t.phase.textContent = r.skipped ? '已存在' : '完成';
+        } else {
+          t.phase.textContent = '失败';
+        }
+        t.speed.textContent = '';
+      }
     }
+    log('');
+    log(msg.message, msg.ok ? 'success' : 'error');
   }
 });
 
