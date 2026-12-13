@@ -253,40 +253,39 @@ async function speedTest(urls, emit) {
   if (best) {
     emit({ type: 'log', text: `→ 最快线路：${hostOf(best.url)}（${Math.round(sampleBps(best) / 1024)} KB/s）` });
   }
-  return [...new Set(ranked)];
+  const unique = [...new Set(ranked)];
+
+  // ★★★ 只选择下载速度 ≥ 1 MiB/s 的线路作为下载候选 ★★★
+  const bpsOf = new Map();
+  for (const s of small) bpsOf.set(s.url, sampleBps(s));
+  for (const s of big) bpsOf.set(s.url, sampleBps(s)); // 复测结果覆盖小样本
+  const qualified = unique.filter((u) => (bpsOf.get(u) || 0) >= MIN_DOWNLOAD_BPS);
+  const unqualified = unique.filter((u) => !qualified.includes(u));
+
+  if (qualified.length > 0) {
+    emit({
+      type: 'log',
+      text: `→ 达标线路（≥ ${(MIN_DOWNLOAD_BPS / 1024 / 1024).toFixed(1)} MB/s）：${qualified.map(hostOf).join('、')}`,
+    });
+    // 达标线路优先；不达标线路放在后面仅作为兜底
+    return [...qualified, ...unqualified];
+  }
+
+  // ★ 没有任何线路达到 1 MiB/s：退回用最快线路兜底，保证仍能下载
+  emit({
+    type: 'log',
+    text: `⚠ 没有线路达到 ${(MIN_DOWNLOAD_BPS / 1024 / 1024).toFixed(1)} MB/s，改用最快线路兜底`,
+  });
+  return unique;
 }
 
 // ---- 下载 ----
-// opts: { minSpeedBps?, speedWindowMs?, resume? }
-// resume=true 时：若存在 .part 文件，会带上 Range 头做断点续传。
+// opts: { minSpeedBps?: number, speedWindowMs?: number }
 // 当滚动窗口（默认 10s）内平均速度低于 minSpeedBps 时，主动 abort 并抛出 abortedBySpeed；
 // 但进度已超过 NEAR_DONE_RATIO（默认 90%）时，即便慢也坚持用原线路跑完。
+// 注意：本版本已移除断点续传，每次下载都从 0 开始。
 async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
-  const {
-    minSpeedBps = 0,
-    speedWindowMs = SPEED_WINDOW_MS,
-    resume = false,
-  } = opts;
-
-  // ---------- ★ 断点续传：检测已有 .part ----------
-  let resumeFrom = 0;
-  if (resume && existsSync(partPath)) {
-    try { resumeFrom = statSync(partPath).size; } catch { resumeFrom = 0; }
-    // 若已有 .part 且 expectSize 已知、大小已达预期，就不用再下了
-    if (expectSize > 0 && resumeFrom === expectSize) {
-      emit({ type: 'progress', received: resumeFrom, total: expectSize, percent: 100, speed: 0 });
-      return;
-    }
-    // 若 .part 比预期还大，说明分片有问题，清掉
-    if (expectSize > 0 && resumeFrom > expectSize) {
-      emit({ type: 'log', text: `分片大小异常（${resumeFrom}B > ${expectSize}B），清除后重下` });
-      try { rmSync(partPath, { force: true }); } catch {}
-      resumeFrom = 0;
-    }
-  }
-
-  const headers = { 'User-Agent': UA };
-  if (resumeFrom > 0) headers['Range'] = `bytes=${resumeFrom}-`;
+  const { minSpeedBps = 0, speedWindowMs = SPEED_WINDOW_MS } = opts;
 
   const ac = new AbortController();
   let abortedBySpeed = false;
@@ -294,7 +293,7 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
 
   const res = await request(url, {
     method: 'GET',
-    headers,
+    headers: { 'User-Agent': UA },
     headersTimeout: 20000,
     bodyTimeout: 0, // 大文件慢速下载：关闭 body 超时
     signal: ac.signal,                          // ★ 允许被速度监控中止
@@ -308,59 +307,15 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
     const next = new URL(String(loc), url).toString();
     return downloadOne(next, partPath, expectSize, emit, depth + 1, opts);
   }
-
-  // ★ 416：Range 被拒绝（.part 可能异常，例如服务器文件已变），清掉重试
-  if (res.statusCode === 416) {
-    await res.body.dump();
-    if (depth < 3) {
-      emit({ type: 'log', text: `断点续传被拒绝（HTTP 416），清除残留分片后重试` });
-      try { rmSync(partPath, { force: true }); } catch {}
-      return downloadOne(url, partPath, expectSize, emit, depth + 1, { ...opts, resume: false });
-    }
-    throw new Error('断点续传失败（HTTP 416）');
-  }
-
-  if (res.statusCode !== 200 && res.statusCode !== 206) {
+  if (res.statusCode !== 200) {
     await res.body.dump();
     throw new Error(`HTTP ${res.statusCode}`);
   }
 
-  // ---------- ★ 根据状态码决定「续写」还是「重下」 ----------
-  let total = expectSize || 0;
-  let appendMode = false;
+  const total = Number(res.headers['content-length']) || expectSize || 0;
   let received = 0;
-
-  if (res.statusCode === 206 && resumeFrom > 0) {
-    // 206：从断点续传，追加写
-    appendMode = true;
-    received = resumeFrom;
-    const cr = res.headers['content-range']; // 形如 bytes 1000-9999/10000
-    if (cr) {
-      const m = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(String(cr));
-      if (m && m[3] !== '*') total = Number(m[3]);
-    }
-    emit({ type: 'log', text: `断点续传：从 ${(resumeFrom / 1024 / 1024).toFixed(2)} MB 继续（总 ${total ? (total / 1024 / 1024).toFixed(2) + ' MB' : '未知'}）` });
-    if (total > 0) {
-      emit({
-        type: 'progress',
-        received,
-        total,
-        percent: Math.floor((received * 100) / total),
-        speed: 0,
-      });
-    }
-  } else {
-    // 200：服务器不支持 Range（或本来就是全新下载），从头开始
-    if (resumeFrom > 0) {
-      emit({ type: 'log', text: `服务器不支持断点续传，从头下载` });
-    }
-    total = Number(res.headers['content-length']) || expectSize || 0;
-    appendMode = false;
-    received = 0;
-  }
-
   let lastT = Date.now();
-  let lastB = received;
+  let lastB = 0;
   let speed = 0;
 
   res.body.on('data', (chunk) => {
@@ -379,11 +334,11 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
   // ★★★ 但进度 > NEAR_DONE_RATIO（默认 90%）后不再判定，让原线路跑完 ★★★
   if (minSpeedBps > 0) {
     const t0 = Date.now();
-    const samples = [{ t: t0, bytes: received }]; // { 时间戳, 累计字节 }
+    const samples = [{ t: t0, bytes: 0 }]; // { 时间戳, 累计字节 }
     speedCheck = setInterval(() => {
       if (abortedBySpeed) return;
 
-      // ★★ 关键：接近完成（>90%）时不再因速度慢切线路 ★★
+      // ★★ 接近完成（>90%）时不再因速度慢切线路 ★★
       if (total > 0 && received / total > NEAR_DONE_RATIO) return;
 
       const now = Date.now();
@@ -409,8 +364,8 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
   }
 
   // ★★★ 核心：Node.js 原生流管道（C层直接搬运数据） ★★★
-  // ★ 续传用 'a'（追加），全量下载用 'w'（截断）
-  const ws = createWriteStream(partPath, { flags: appendMode ? 'a' : 'w' });
+  // 每次下载都从头写（flags 默认 'w'，覆盖旧分片）
+  const ws = createWriteStream(partPath);
   try {
     await pipeline(res.body, ws);
   } catch (e) {
@@ -429,12 +384,6 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
 
   if (total && received !== total) {
     emit({ type: 'log', text: `更新下载：字节数不符（收到 ${received} / 预期 ${total}）` });
-    // ★ 未下完 → 抛 incomplete，让外层用 .part 继续续传（不删分片）
-    if (received < total) {
-      const err = new Error(`下载不完整（${received}/${total}），可继续续传`);
-      err.incomplete = true;
-      throw err;
-    }
   }
   emit({ type: 'progress', received, total: total || received, percent: 100, speed });
 }
@@ -448,16 +397,8 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
   }
 
   const part = dest + '.part';
-
-  // ★ 检测到残留分片时给个提示（后续会尝试断点续传）
-  if (existsSync(part)) {
-    try {
-      const sz = statSync(part).size;
-      if (sz > 0) {
-        emit({ type: 'log', text: `检测到未完成的分片（${(sz / 1024 / 1024).toFixed(2)} MB），将尝试断点续传` });
-      }
-    } catch {}
-  }
+  // ★ 已移除断点续传：清掉可能残留的旧分片，保证从头下载
+  rmSync(part, { force: true });
 
   let lastErr = '下载失败';
 
@@ -469,6 +410,7 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
 
   let urls = accelUrls;
   try {
+    // ★ speedTest 内部只挑速度 ≥ 1 MiB/s 的线路作为候选
     const ranked = await speedTest(accelUrls, emit);
     urls = prioritizePreferred(ranked, savedPrefix);
   } catch (e) {
@@ -476,7 +418,7 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
     urls = prioritizePreferred(accelUrls, savedPrefix);
   }
 
-  // ★★★ 速度门限 + 自动换线 + 无限制重试 + 断点续传 ★★★
+  // ★★★ 速度门限 + 自动换线 + 无限制重试（无断点续传） ★★★
   let remaining = urls.slice();
   let round = 0;
 
@@ -506,11 +448,9 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
     emit({ type: 'phase', text: `下载中 · ${host}` });
 
     try {
-      // ★ 传 resume: true —— 关键：允许从已存在的 .part 继续
       await downloadOne(url, part, expectSize, emit, 0, {
         minSpeedBps: MIN_DOWNLOAD_BPS,
         speedWindowMs: SPEED_WINDOW_MS,
-        resume: true,
       });
       rmSync(dest, { force: true });
       renameSync(part, dest);
@@ -528,14 +468,13 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
       return { ok: true, path: dest };
     } catch (e) {
       lastErr = e.message || String(e);
-
-      // ★★ 关键改动：不再删除 .part，保留分片供下一条线路续传 ★★
-      // rmSync(part, { force: true });   ← 已移除
+      // ★ 无断点续传：失败后丢弃分片，换线路从 0 重下
+      rmSync(part, { force: true });
 
       if (e.abortedBySpeed) {
         emit({
           type: 'log',
-          text: `⚡ ${host} 平均速度低于 ${(MIN_DOWNLOAD_BPS / 1024 / 1024).toFixed(1)} MB/s（${SPEED_WINDOW_MS / 1000}s），切换线路（保留已下载部分续传）`,
+          text: `⚡ ${host} 平均速度低于 ${(MIN_DOWNLOAD_BPS / 1024 / 1024).toFixed(1)} MB/s（${SPEED_WINDOW_MS / 1000}s），准备切换线路`,
         });
 
         // ★ 无限制重新测速，结果中仍优先已记住线路
@@ -549,7 +488,7 @@ async function downloadPackage(accelUrls, dest, expectSize, emit) {
           remaining.push(url);
         }
       } else {
-        emit({ type: 'log', text: `更新下载失败（${host}）：${lastErr}（已下载部分已保留，下条线路会续传）` });
+        emit({ type: 'log', text: `更新下载失败（${host}）：${lastErr}` });
         // 普通失败：丢弃该线路，等 remaining 耗尽后自动进入下一轮无限制重试
       }
     }
@@ -635,17 +574,10 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
       return await downloadPackage(candidates, fullPath, 0, emit);
     }
     // 非 GitHub 的普通链接：单线路，不启用速度门限（无替代线路可换）
-    // ★ 开启断点续传：若存在 .part，会尝试从断点续传
+    // ★ 已移除断点续传：先清掉旧分片，从头下载
     const part = fullPath + '.part';
-    if (existsSync(part)) {
-      try {
-        const sz = statSync(part).size;
-        if (sz > 0) {
-          emit({ type: 'log', text: `检测到未完成的分片（${(sz / 1024 / 1024).toFixed(2)} MB），将尝试断点续传` });
-        }
-      } catch {}
-    }
-    await downloadOne(rawUrl, part, 0, emit, 0, { resume: true });
+    rmSync(part, { force: true });
+    await downloadOne(rawUrl, part, 0, emit, 0);
     rmSync(fullPath, { force: true });
     renameSync(part, fullPath);
     emit({ type: 'done', ok: true, message: `下载完成：${fullPath}` });
