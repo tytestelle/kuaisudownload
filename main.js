@@ -1,4 +1,4 @@
-// main.js — 双线程下载（A：测速优选；B：快速线路直连）+ 暂停 + 中断 + 重置
+// main.js — 双线程下载（A：测速优选；B：只用 fast-lines.txt 第一行）+ 暂停 + 中断 + 重置
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron');
 const { Agent, request } = require('undici');
 const {
@@ -104,6 +104,11 @@ function withSSuffix(filename) {
 
 // =========================================================================
 // [3] 快速线路记录（程序根目录下的 fast-lines.txt）
+//
+// 语义：
+//   - B 线程只使用第一行对应的线路下载；第一行失败则 B 报错结束，不换线。
+//   - A 线程成功后把线路追加到文件末尾（已存在则跳过），不改变第一行。
+//   - 用户手动删除某行即可停用该线路；删掉第一行后下一行自动成为第一行。
 // =========================================================================
 function appRootDir() {
   if (process.env.PORTABLE_EXECUTABLE_DIR) return process.env.PORTABLE_EXECUTABLE_DIR;
@@ -145,12 +150,14 @@ function loadPreferredLines() {
   }
 }
 
-function savePreferredLine(prefix, host) {
+// 追加到文件末尾；已存在则不重复添加
+function appendPreferredLine(prefix, host) {
   try {
     const p = fastLinesPath();
     let lines = loadPreferredLines();
-    lines = lines.filter((l) => l !== prefix);
-    lines.unshift(prefix);
+    if (lines.includes(prefix)) return { added: false, path: p };
+
+    lines.push(prefix);
     if (lines.length > FAST_LINES_MAX) lines = lines.slice(0, FAST_LINES_MAX);
 
     mkdirSync(appRootDir(), { recursive: true });
@@ -165,9 +172,9 @@ function savePreferredLine(prefix, host) {
       '',
     ].join('\n');
     writeFileSync(p, content, 'utf8');
-    return true;
+    return { added: true, path: p };
   } catch {
-    return false;
+    return { added: false, path: fastLinesPath() };
   }
 }
 
@@ -504,6 +511,7 @@ async function downloadOne(url, partPath, expectSize, emit, depth, opts = {}) {
 
 // -------------------------------------------------------------------------
 // 线程 A：原逻辑（测速 + 1MB/s 速度门限 + 换线），不读 fast-lines.txt
+// 成功后把线路追加到 fast-lines.txt 末尾
 // -------------------------------------------------------------------------
 async function downloadPackage(accelUrls, dest, expectSize, emit, opts = {}) {
   const { threadState } = opts;
@@ -587,13 +595,14 @@ async function downloadPackage(accelUrls, dest, expectSize, emit, opts = {}) {
       rmSync(dest, { force: true });
       renameSync(part, dest);
 
+      // 成功的线路追加到 fast-lines.txt 末尾（第一行始终由用户手动维护）
       const usedPrefix = prefixOfUrl(url);
       if (usedPrefix) {
-        const saved = savePreferredLine(usedPrefix, host);
-        if (saved) {
-          emit({ type: 'log', text: `已记住快速线路：${host}（${fastLinesPath()}）` });
+        const r = appendPreferredLine(usedPrefix, host);
+        if (r.added) {
+          emit({ type: 'log', text: `已追加快速线路：${host}（${fastLinesPath()}）` });
         } else {
-          emit({ type: 'log', text: `⚠ 无法写入快速线路文件（可能无写权限）：${fastLinesPath()}` });
+          emit({ type: 'log', text: `该线路已在快速线路文件中：${host}` });
         }
       }
 
@@ -648,7 +657,9 @@ async function downloadPackage(accelUrls, dest, expectSize, emit, opts = {}) {
 }
 
 // -------------------------------------------------------------------------
-// 线程 B：直接使用 fast-lines.txt 中的快速线路，不测速、不限速
+// 线程 B：只用 fast-lines.txt 第一行对应的线路直连，不测速、不限速
+// 第一行不存在/不匹配/失败 → B 报错结束，不换线
+// 成功后不写文件
 // -------------------------------------------------------------------------
 async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {}) {
   const { threadState } = opts;
@@ -663,25 +674,31 @@ async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {})
   const part = dest + '.part';
   rmSync(part, { force: true });
 
+  // ★ 只使用 fast-lines.txt 第一行
   const savedLines = loadPreferredLines();
-  const savedUrls = [];
-  for (const prefix of savedLines) {
-    const u = accelUrls.find((x) => x.startsWith(prefix));
-    if (u && !savedUrls.includes(u)) savedUrls.push(u);
+  const firstPrefix = savedLines[0] || null;
+
+  if (!firstPrefix) {
+    const msg = `fast-lines.txt 为空或不存在（${fastLinesPath()}），B 线程不下载`;
+    emit({ type: 'log', text: msg });
+    if (threadState) threadState.done = true;
+    return { ok: false, error: msg };
   }
 
-  let urls;
-  if (savedUrls.length > 0) {
-    urls = [...savedUrls, ...accelUrls.filter((u) => !savedUrls.includes(u))];
-    emit({ type: 'log', text: `使用记住的快速线路直连（不测速、不限速）：${savedUrls.map(hostOf).join('、')}` });
-  } else {
-    urls = accelUrls.slice();
-    emit({ type: 'log', text: `fast-lines.txt 中暂无记录，按候选顺序直连（不测速、不限速）` });
+  const firstUrl = accelUrls.find((x) => x.startsWith(firstPrefix));
+  if (!firstUrl) {
+    const msg = `第一行线路 ${firstPrefix} 未匹配到任何候选 URL，B 线程不下载`;
+    emit({ type: 'log', text: msg });
+    if (threadState) threadState.done = true;
+    return { ok: false, error: msg };
   }
+
+  emit({
+    type: 'log',
+    text: `使用第一行线路直连（不测速、不限速）：${hostOf(firstUrl)}（${firstPrefix}）`,
+  });
 
   let lastErr = '下载失败';
-  let round = 0;
-  let remaining = urls.slice();
   let totalAttempts = 0;
 
   while (true) {
@@ -696,26 +713,15 @@ async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {})
       break;
     }
 
-    if (remaining.length === 0) {
-      round++;
-      emit({ type: 'log', text: `快速线路已全部尝试，开始第 ${round} 轮重试…` });
-      remaining = urls.slice();
-      if (remaining.length === 0) { lastErr = '没有可用的快速线路'; break; }
-      await new Promise((r) => setTimeout(r, Math.min(round, 5) * 1000));
-      continue;
-    }
-
-    const url = remaining.shift();
-    const host = hostOf(url);
     totalAttempts++;
-    emit({ type: 'log', text: `快速直连下载：尝试 ${host}` });
-    emit({ type: 'phase', text: `快速直连下载中 · ${host}` });
+    emit({ type: 'log', text: `快速直连下载：尝试 ${hostOf(firstUrl)}（第 ${totalAttempts} 次）` });
+    emit({ type: 'phase', text: `快速直连下载中 · ${hostOf(firstUrl)}` });
 
     const controller = new AbortController();
     if (threadState) threadState.controller = controller;
 
     try {
-      await downloadOne(url, part, expectSize, emit, 0, {
+      await downloadOne(firstUrl, part, expectSize, emit, 0, {
         minSpeedBps: 0,
         externalSignal: controller.signal,
       });
@@ -731,19 +737,10 @@ async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {})
       rmSync(dest, { force: true });
       renameSync(part, dest);
 
-      const usedPrefix = prefixOfUrl(url);
-      if (usedPrefix) {
-        const saved = savePreferredLine(usedPrefix, host);
-        if (saved) {
-          emit({ type: 'log', text: `已记住快速线路：${host}（${fastLinesPath()}）` });
-        } else {
-          emit({ type: 'log', text: `⚠ 无法写入快速线路文件（可能无写权限）：${fastLinesPath()}` });
-        }
-      }
-
+      // ★ B 线程成功不写文件，第一行由用户维护
       if (threadState) { threadState.done = true; threadState.ok = true; }
 
-      emit({ type: 'log', text: `快速直连完成 ${dest}（源 ${host}，${formatBytes(actualSize)}）` });
+      emit({ type: 'log', text: `快速直连完成 ${dest}（源 ${hostOf(firstUrl)}，${formatBytes(actualSize)}）` });
       return { ok: true, path: dest };
     } catch (e) {
       if (e.abortedExternally || (threadState && threadState.aborted)) {
@@ -756,9 +753,9 @@ async function downloadPackageFast(accelUrls, dest, expectSize, emit, opts = {})
       lastErr = e.message || String(e);
       rmSync(part, { force: true });
       if (e.sizeMismatch) {
-        emit({ type: 'log', text: `✗ ${host} 大小异常：${lastErr}` });
+        emit({ type: 'log', text: `✗ ${hostOf(firstUrl)} 大小异常：${lastErr}` });
       } else {
-        emit({ type: 'log', text: `快速直连失败（${host}）：${lastErr}` });
+        emit({ type: 'log', text: `快速直连失败（${hostOf(firstUrl)}）：${lastErr}` });
       }
     } finally {
       if (threadState && threadState.controller === controller) {
@@ -825,7 +822,7 @@ ipcMain.handle('set-paused', (_e, p) => {
   return true;
 });
 
-// ★ 中断所有未完成线程
+// 中断所有未完成线程
 ipcMain.handle('abort-incomplete', () => {
   const emit = (msg) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('progress', msg);
@@ -917,10 +914,9 @@ ipcMain.handle('start-download', async (_e, { url, dest, filename }) => {
       const fastFilename = withSSuffix(filename);
       const fastPath = join(dest, fastFilename);
 
-      emit({ type: 'log', text: `并行下载：线程A → ${filename}；线程B（快速线路直连）→ ${fastFilename}` });
+      emit({ type: 'log', text: `并行下载：线程A → ${filename}；线程B（快速线路第一行直连）→ ${fastFilename}` });
       emit({ type: 'log', text: '' });
 
-      // 新会话
       currentSession = {
         threads: {
           A: newSessionThread(fullPath),
